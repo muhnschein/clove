@@ -190,6 +190,7 @@ mod seccomp {
         libc::SYS_clock_gettime,
         libc::SYS_gettimeofday,
         libc::SYS_clock_nanosleep,
+        libc::SYS_nanosleep,
         libc::SYS_openat,
         libc::SYS_close,
         libc::SYS_read,
@@ -257,6 +258,16 @@ mod seccomp {
         )?)
     }
 
+    #[allow(
+        clippy::useless_conversion,
+        reason = "a no-op where the request is already a c_ulong, a real \
+                  conversion where it is a c_int; this is the spelling both \
+                  libcs accept"
+    )]
+    fn fionbio() -> u64 {
+        u64::try_from(libc::FIONBIO).unwrap_or(u64::MAX)
+    }
+
     fn argument_restricted() -> Result<Vec<(libc::c_long, Vec<SeccompRule>)>, seccompiler::Error> {
         use SeccompCmpArgLen::{Dword, Qword};
 
@@ -279,7 +290,7 @@ mod seccomp {
                     1,
                     Qword,
                     SeccompCmpOp::Eq,
-                    libc::FIONBIO,
+                    fionbio(),
                 )?])?],
             ),
             (
