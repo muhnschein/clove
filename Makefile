@@ -1,5 +1,5 @@
 .PHONY: test smoke chaos router router-trace install-test fmt lint comment-lint man-lint \
-        doc-lint fuzz fuzz-all fuzz-seed fuzz-coverage fuzz-sanitizer-ab install uninstall
+        doc-lint fuzz fuzz-all fuzz-seed fuzz-coverage fuzz-sanitizer-ab container install uninstall
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
@@ -75,6 +75,10 @@ man-lint:
 
 doc-lint:
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+
+IMAGE ?= clove:dev
+container:
+	docker build -f contrib/container/Containerfile -t $(IMAGE) .
 
 install:
 	cargo build --workspace --release
