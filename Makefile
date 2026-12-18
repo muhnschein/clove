@@ -91,15 +91,17 @@ install:
 	sed -e 's|@BINDIR@|$(BINDIR)|g' -e 's|@SYSCONFDIR@|$(SYSCONFDIR)|g' \
 		$(UNIT_SRC) > $(DESTDIR)$(UNITDIR)/clove.service
 	chmod 0644 $(DESTDIR)$(UNITDIR)/clove.service
-	@if [ "$(UNIT_KIND)" = system ]; then \
-		install -d $(DESTDIR)$(SYSCONFDIR)/clove; \
-		if [ -e $(DESTDIR)$(SYSCONFDIR)/clove/clove.conf ] || \
-			[ -L $(DESTDIR)$(SYSCONFDIR)/clove/clove.conf ]; then \
-			echo "kept the existing $(DESTDIR)$(SYSCONFDIR)/clove/clove.conf"; \
+	@set -e; conf="$(DESTDIR)$(SYSCONFDIR)/clove/clove.conf"; \
+	if [ "$(UNIT_KIND)" = system ]; then \
+		install -d "$(DESTDIR)$(SYSCONFDIR)/clove"; \
+		if [ -d "$$conf" ]; then \
+			echo "$$conf is a directory; move it away and run make install again" >&2; \
+			exit 1; \
+		elif [ -e "$$conf" ] || [ -L "$$conf" ]; then \
+			echo "kept the existing $$conf"; \
 		else \
-			install -m 0644 contrib/systemd/system/clove.conf \
-				$(DESTDIR)$(SYSCONFDIR)/clove/clove.conf; \
-			echo "installed $(DESTDIR)$(SYSCONFDIR)/clove/clove.conf"; \
+			install -m 0644 contrib/systemd/system/clove.conf "$$conf"; \
+			echo "installed $$conf"; \
 		fi; \
 	fi
 	@echo

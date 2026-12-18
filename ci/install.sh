@@ -21,6 +21,18 @@ stage_install() {
     }
 }
 
+stage_install_fails() {
+    destdir=$1
+    if make -s -C "$root" install DESTDIR="$destdir" PREFIX=/usr/local SYSCONFDIR=/etc \
+        >"$work/make.log" 2>&1; then
+        cat "$work/make.log" >&2
+        fail "make install DESTDIR=$destdir succeeded"
+    fi
+    if grep -F -e "installed $destdir/etc/clove/clove.conf" -e "systemctl" "$work/make.log" >&2; then
+        fail "a failed make install printed a success or enable line"
+    fi
+}
+
 unit_key() {
     unit_file=$1
     key=$2
@@ -71,6 +83,19 @@ cp "$conf" "$work/edited.conf"
 stage_install "$stage" /usr/local /etc
 cmp -s "$conf" "$work/edited.conf" || fail "reinstall changed $conf"
 expect_order "$work/make.log" "kept the existing $conf" "systemctl enable --now clove"
+
+echo "install: a directory at the config path fails the install"
+stage="$work/conf-dir"
+mkdir -p "$stage/etc/clove/clove.conf"
+stage_install_fails "$stage"
+grep -qF "$stage/etc/clove/clove.conf is a directory" "$work/make.log" \
+    || fail "the failure does not name the directory: $(cat "$work/make.log")"
+
+echo "install: a blocked config directory fails the install"
+stage="$work/blocked"
+mkdir -p "$stage"
+: >"$stage/etc"
+stage_install_fails "$stage"
 
 echo "install: SYSCONFDIR places the config where the unit reads it"
 stage="$work/sysconfdir"
