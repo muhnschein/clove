@@ -25,7 +25,7 @@ jobs:
         run: |
           make comment-lint
           mkdir -p coverage
-          python3 -m pip install coverage==7.13.4
+          python3 -m pip install --only-binary :all: coverage==7.13.4
           python3 -m coverage run --branch --include='tools/no_comments.py' tools/no_comments_test.py
           python3 -m coverage xml -o coverage/python.xml
       - name: Measure Rust coverage
