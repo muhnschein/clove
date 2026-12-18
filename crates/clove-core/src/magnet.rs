@@ -47,7 +47,8 @@ impl Magnet {
             };
             match key {
                 "xt" => {
-                    if let Some(hash) = value.strip_prefix("urn:btih:") {
+                    let value = http::percent_decode(value);
+                    if let Some(hash) = value.strip_prefix(b"urn:btih:") {
                         let hash = parse_btih(hash)?;
                         if info_hash.is_some_and(|seen| seen != hash) {
                             return Err(Error::ConflictingInfoHash);
@@ -80,17 +81,19 @@ impl Magnet {
     }
 }
 
-fn parse_btih(value: &str) -> Result<[u8; 20], Error> {
+fn parse_btih(value: &[u8]) -> Result<[u8; 20], Error> {
     if value.len() == 40 {
         let mut out = [0u8; 20];
         for (i, byte) in out.iter_mut().enumerate() {
-            let hi = hex_nibble(value.as_bytes()[i * 2])?;
-            let lo = hex_nibble(value.as_bytes()[i * 2 + 1])?;
+            let hi = hex_nibble(value[i * 2])?;
+            let lo = hex_nibble(value[i * 2 + 1])?;
             *byte = (hi << 4) | lo;
         }
         Ok(out)
     } else if value.len() == 32 {
-        let lower = value.to_ascii_lowercase();
+        let lower = std::str::from_utf8(value)
+            .map_err(|_| Error::BadInfoHash)?
+            .to_ascii_lowercase();
         let bytes = i2pnet::addr::base32_decode(&lower).ok_or(Error::BadInfoHash)?;
         bytes.try_into().map_err(|_| Error::BadInfoHash)
     } else {
@@ -179,6 +182,42 @@ mod tests {
         ))
         .expect("one hash, two spellings");
         assert_eq!(same.info_hash, [0xFF; 20]);
+    }
+
+    #[test]
+    fn a_percent_encoded_xt_names_the_same_hash_as_a_literal_one() {
+        let h = "0123456789abcdef0123456789abcdef01234567";
+        let tr = "&tr=http://tracker.i2p/announce";
+        let literal = Magnet::parse(&format!("magnet:?xt=urn:btih:{h}{tr}")).unwrap();
+        let encoded = Magnet::parse(&format!("magnet:?xt=urn%3Abtih%3A{h}{tr}")).unwrap();
+        let lower = Magnet::parse(&format!("magnet:?xt=urn%3abtih%3a{h}{tr}")).unwrap();
+        assert_eq!(encoded, literal);
+        assert_eq!(lower, literal);
+    }
+
+    #[test]
+    fn conflicts_and_bad_hashes_are_judged_after_decoding() {
+        let a = "0123456789abcdef0123456789abcdef01234567";
+        let b = "ffffffffffffffffffffffffffffffffffffffff";
+        assert_eq!(
+            Magnet::parse(&format!("magnet:?xt=urn:btih:{a}&xt=urn%3Abtih%3A{b}")),
+            Err(Error::ConflictingInfoHash)
+        );
+        let same = Magnet::parse(&format!("magnet:?xt=urn%3Abtih%3A{b}&xt=urn:btih:{b}"))
+            .expect("one hash, two encodings");
+        assert_eq!(same.info_hash, [0xFF; 20]);
+        assert_eq!(
+            Magnet::parse("magnet:?xt=urn%3Abtih%3Atooshort"),
+            Err(Error::BadInfoHash)
+        );
+        assert_eq!(
+            Magnet::parse(&format!("magnet:?xt=urn%3Abtih%3A%FF{}", &a[1..])),
+            Err(Error::BadInfoHash)
+        );
+        assert_eq!(
+            Magnet::parse(&format!("magnet:?xt=urn%3Abtih%3A%FF{}", "A".repeat(31))),
+            Err(Error::BadInfoHash)
+        );
     }
 
     #[test]

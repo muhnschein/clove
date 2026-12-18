@@ -2036,7 +2036,12 @@ mod tests {
             .fetch_context(&info_hash, generation)
             .unwrap()
             .unwrap();
-        let (found, round) = crate::try_fetch_round(&ctx, info_hash, true);
+        let (found, round) = crate::try_fetch_round(
+            &ctx,
+            info_hash,
+            &mut crate::MagnetTrackers::default(),
+            &crate::unix_now,
+        );
         assert!(
             found.is_none(),
             "an unresolvable tracker yields no metadata"
@@ -2125,6 +2130,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut rounds = 0;
+        let mut trackers = crate::MagnetTrackers::default();
         loop {
             assert!(Instant::now() < deadline, "metadata fetch did not finish");
             let ctx = registry
@@ -2132,7 +2138,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             rounds += 1;
-            let (found, round) = crate::try_fetch_round(&ctx, info_hash, true);
+            let (found, round) =
+                crate::try_fetch_round(&ctx, info_hash, &mut trackers, &crate::unix_now);
             registry.note_fetch_round(&info_hash, generation, rounds, &round);
             let listed = registry.list();
             let pending = listed
@@ -2361,7 +2368,12 @@ mod tests {
             .fetch_context(&info_hash, generation)
             .unwrap()
             .unwrap();
-        let (found, round) = crate::try_fetch_round(&ctx, info_hash, true);
+        let (found, round) = crate::try_fetch_round(
+            &ctx,
+            info_hash,
+            &mut crate::MagnetTrackers::default(),
+            &crate::unix_now,
+        );
         assert!(found.is_none(), "there was nobody to fetch from");
         assert_eq!(round.peers_tried, 1, "the peer was dialed");
         registry.note_fetch_round(&info_hash, generation, 1, &round);

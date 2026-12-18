@@ -488,6 +488,13 @@ impl std::error::Error for Error {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slash_in_the_query_of_an_empty_path_stays_in_the_query() {
+        let (host, req) = build_announce("http://tracker.i2p?group=a/b", &params()).unwrap();
+        assert_eq!(host, "tracker.i2p");
+        assert!(req.starts_with(b"GET /?group=a/b&info_hash="));
+    }
     use crate::bencode::encode;
     use std::collections::BTreeMap;
 

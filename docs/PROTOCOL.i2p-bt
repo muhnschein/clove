@@ -812,7 +812,8 @@ describing anything clove does.
     neither dials it nor lets a tracker or PEX message remember it.
 
 4.5 [decided] Magnet links (clove-core::magnet): `magnet:?xt=urn:btih:<hex
-    40 | base32 32>`; `dn` and `tr` are percent-decoded, `tr` filtered to
+    40 | base32 32>`; `xt`, `dn` and `tr` values percent-decoded once before
+    use, so `urn%3Abtih%3A` names same hash as `urn:btih:`. `tr` filtered to
     I2P-only like .torrent announce URLs.
 
 4.6 [open] I2P `maggot://` links are a distinct, underspecified format.
