@@ -260,6 +260,15 @@ impl Hosted {
         Ok(())
     }
 
+    fn unconfirm(&mut self, state_dir: &Path, info_hash: &[u8; 20]) {
+        self.held = Held::Unconfirmed;
+        if self.verified.count() > 0 {
+            self.verified = Bitfield::empty(self.verified.len());
+            self.unsaved_stop = true;
+            self.checkpoint_logged(state_dir, info_hash);
+        }
+    }
+
     fn checkpoint_logged(&mut self, state_dir: &Path, info_hash: &[u8; 20]) {
         if let Err(e) = self.checkpoint(state_dir, info_hash) {
             eprintln!("cloved: persisting {}: {e}", hex(info_hash));
@@ -469,7 +478,7 @@ where
                 eprintln!("cloved: starting {}: {e}", hex(&info_hash));
                 if let Some(hosted) = self.torrents.get_mut(&info_hash) {
                     hosted.start_error = Some(format!("opening the download files: {e}"));
-                    hosted.held = Held::Unconfirmed;
+                    hosted.unconfirm(&self.state_dir, &info_hash);
                 }
             }
         }
@@ -1200,14 +1209,14 @@ where
             Ok(have) => have,
             Err(e) => {
                 let why = format!("checking the data on disk: {e}");
-                if hosted.held == Held::Unconfirmed {
-                    hosted.start_error = Some(why.clone());
-                }
+                hosted.unconfirm(&self.state_dir, &info_hash);
+                hosted.start_error = Some(why.clone());
                 hosted.storage_error = Some(why);
                 return Err(ActionError::Io(e));
             }
         };
         hosted.storage_error = None;
+        hosted.start_error = None;
         hosted.held = Held::Confirmed;
         hosted.verified = have.clone();
         hosted.have = have;
@@ -2473,6 +2482,103 @@ mod tests {
         drop(registry);
         let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
         assert_eq!(state_and_have(&mut reopened, &info_hash).1, 3);
+    }
+
+    #[test]
+    fn the_need_to_reverify_survives_a_restart_before_the_recheck() {
+        let net = MockNet::new();
+        let data = TempDir::new("unopenable-restart");
+        let (mut registry, info_hash) = hosted_with_data(&data, "unopenable-restart");
+        let blocker = block_the_file(&data, "unopenable-restart");
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
+        drop(registry);
+
+        fs::remove_dir_all(&blocker).unwrap();
+        let mut altered = fixture("unopenable-restart").0;
+        altered[0] ^= 0xFF;
+        fs::write(&blocker, altered).unwrap();
+
+        let (mut reopened, scanned) = reopen_and_scan(&data, &info_hash);
+        assert!(
+            scanned,
+            "the restart must verify what the failed start left unconfirmed"
+        );
+        assert_eq!(state_and_have(&mut reopened, &info_hash).1, 3);
+    }
+
+    #[test]
+    fn an_unconfirmed_mark_that_could_not_be_saved_is_saved_on_a_later_tick() {
+        let net = MockNet::new();
+        let data = TempDir::new("unopenable-unsaved");
+        let (mut registry, info_hash) = hosted_with_data(&data, "unopenable-unsaved");
+        block_the_file(&data, "unopenable-unsaved");
+        let blocked = BlockedResume::new(&data, &info_hash);
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
+        blocked.lift();
+
+        let resume_path = data.0.join(format!("state/{}.resume", hex(&info_hash)));
+        let saved = Resume::decode(&fs::read(&resume_path).unwrap()).unwrap();
+        assert!(
+            saved.verified.iter().any(|&b| b != 0),
+            "the old resume is back"
+        );
+        registry.persist_progress();
+        let saved = Resume::decode(&fs::read(&resume_path).unwrap()).unwrap();
+        assert!(
+            saved.verified.iter().all(|&b| b == 0),
+            "verified {:?}",
+            saved.verified
+        );
+        assert!(
+            saved.have.iter().any(|&b| b != 0),
+            "have kept for the rescan"
+        );
+    }
+
+    #[test]
+    fn a_failed_startup_scan_keeps_the_swarm_stopped_until_a_recheck_succeeds() {
+        let net = MockNet::new();
+        let data = TempDir::new("unopenable-startup");
+        let (mut registry, info_hash) = hosted_with_data(&data, "unopenable-startup");
+        let blocker = block_the_file(&data, "unopenable-startup");
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
+        drop(registry);
+
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let jobs = reopened.pending_scans();
+        assert_eq!(jobs.len(), 1);
+        for job in jobs {
+            let scanned = job.run();
+            assert!(reopened.finish_scan(&job, scanned).is_err());
+        }
+        attach_mock_network(&mut reopened, &net);
+        unopenable(&mut reopened, &info_hash);
+        drop(reopened);
+
+        fs::remove_dir_all(&blocker).unwrap();
+        fs::write(&blocker, fixture("unopenable-startup").0).unwrap();
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let jobs = reopened.pending_scans();
+        assert_eq!(jobs.len(), 1);
+        for job in jobs {
+            assert!(
+                reopened
+                    .finish_scan(&job, Err(io::Error::other("disk on fire")))
+                    .is_err()
+            );
+        }
+        attach_mock_network(&mut reopened, &net);
+        assert_eq!(state_and_have(&mut reopened, &info_hash).0, "verifying");
+        assert!(reopened.torrents[&info_hash].live.is_none());
+
+        run_the_one_recheck(&mut reopened, &info_hash);
+        assert_eq!(
+            state_and_have(&mut reopened, &info_hash),
+            ("seeding".to_owned(), 4)
+        );
     }
 
     #[test]
