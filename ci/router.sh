@@ -142,8 +142,6 @@ daemon_pid=""
 if [ "$trace" = yes ]; then
     echo "router: --- post-init syscalls ---"
     python3 - "$work/trace.txt" <<'PY' || exit 1
-"""Split the trace at the seccomp() that installs the filter and report the half
-after it — which is exactly the set the allowlist must permit."""
 import re, sys
 from collections import Counter
 

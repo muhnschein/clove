@@ -6,13 +6,15 @@ import sys
 import tokenize
 from pathlib import Path
 
-RUST = re.compile(
+RUST_LITERAL = (
     r'\b(?:b|c)?r(?P<hash>#{0,255})".*?"(?P=hash)'
     r'|"(?:\\.|[^"\\])*"'
     r"|'(?:\\.|[^'\\\n])'"
-    r'|(?P<comment>//|/\*|#!?\s*\[\s*doc\s*=)',
-    re.S,
 )
+RUST = re.compile(RUST_LITERAL + r"|(?P<comment>//|/\*)|(?P<attribute>#!?\s*\[)", re.S)
+LITERAL = re.compile(RUST_LITERAL, re.S)
+HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_]\w*)\2")
+PYTHON = re.compile(r"\bpython3?\b")
 SHELL = {".sh", ".bash", ".zsh", ".fish"}
 HASH = {".toml", ".yaml", ".yml", ".dict"}
 DATA = {"LICENSE", "Cargo.lock", "docs/PROTOCOL.i2p-bt", "fuzz/seed-corpus.tar.gz"}
@@ -34,28 +36,129 @@ def starts_comment(line, i, suffix):
     return suffix in SHELL and line[i - 1] in ";|&()"
 
 
-def hash_comment(line, suffix):
-    quote = None
+def scan_hash(line, suffix, quote=None):
     escaped = False
-    for i, char in enumerate(line):
+    heredocs = []
+    i = 0
+    while i < len(line):
+        char = line[i]
         if escaped:
             escaped = False
-        elif char == "\\" and quote != "'":
+        elif char == "\\" and (quote != "'" or suffix == ".fish"):
             escaped = True
-        elif quote == char:
+        elif quote:
+            quote = None if char == quote[-1] else quote
+        elif char in "\"'":
+            quote = "$'" if char == "'" and line[i - 1:i] == "$" else char
+        elif char == "#" and starts_comment(line, i, suffix):
+            return True, None, heredocs
+        elif suffix in SHELL and (heredoc := HEREDOC.match(line, i)):
+            heredocs.append(heredoc)
+            i = heredoc.end()
+            continue
+        i += 1
+    return False, quote, heredocs
+
+
+def hash_comment(line, suffix):
+    return scan_hash(line, suffix)[0]
+
+
+def heredoc_body(lines, start, heredoc):
+    end = start
+    while end < len(lines):
+        line = lines[end].lstrip("\t") if heredoc[1] else lines[end]
+        if line == heredoc[3]:
+            break
+        end += 1
+    return lines[start:end], end + 1
+
+
+def shell_lines(text, suffix):
+    lines = text.split("\n")
+    quote = None
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        comment, quote, heredocs = scan_hash(line, suffix, quote)
+        if comment:
+            yield index
+        for heredoc in heredocs:
+            body, after = heredoc_body(lines, index, heredoc)
+            if PYTHON.search(line):
+                numbers = python_lines("\n".join(body) + "\n")
+            else:
+                numbers = (n for n, text in enumerate(body, 1) if hash_comment(text, suffix))
+            yield from sorted(index + n for n in numbers)
+            index = after
+
+
+def toml_lines(text):
+    quote = None
+    for number, line in enumerate(text.split("\n"), 1):
+        if quote not in ('"""', "'''"):
             quote = None
-        elif not quote and char in "\"'":
-            quote = char
-        elif not quote and char == "#" and starts_comment(line, i, suffix):
-            return True
-    return False
+        i = 0
+        while i < len(line):
+            if quote is None and line[i] == "#":
+                yield number
+                break
+            if quote is None:
+                quote = next((q for q in ('"""', "'''", '"', "'") if line.startswith(q, i)), None)
+                i += len(quote) if quote else 1
+            elif quote[0] == '"' and line[i] == "\\":
+                i += 2
+            elif line.startswith(quote, i):
+                end = i + len(quote)
+                while len(quote) == 3 and line[end:end + 1] == quote[0]:
+                    end += 1
+                i = end
+                quote = None
+            else:
+                i += 1
+
+
+def rust_items(text, start=0):
+    depth = 0
+    i = start
+    while i < len(text):
+        literal = LITERAL.match(text, i)
+        if literal:
+            i = literal.end()
+            continue
+        char = text[i]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+            if depth < 0:
+                yield text[start:i]
+                return
+        elif char == "," and depth == 0:
+            yield text[start:i]
+            start = i + 1
+        i += 1
+    yield text[start:]
+
+
+def rust_documents(meta):
+    meta = meta.strip()
+    if re.match(r"doc\s*=", meta):
+        return True
+    nested = re.fullmatch(r"cfg_attr\s*\((.*)\)", meta, re.S)
+    return bool(nested) and any(rust_documents(item) for item in list(rust_items(nested[1]))[1:])
 
 
 def rust_lines(text):
     last = 0
     line = 1
     for match in RUST.finditer(text):
-        if match["comment"] and match.start() >= last:
+        if match["attribute"]:
+            commented = rust_documents(",".join(rust_items(text, match.end())))
+        else:
+            commented = bool(match["comment"])
+        if commented and match.start() >= last:
             line += text.count("\n", last, match.start())
             yield line
             last = text.find("\n", match.start())
@@ -70,7 +173,7 @@ def line_comment(path, line):
         return line.lstrip().startswith(tuple(markers))
     if path.name == "Makefile" and not line.startswith("\t"):
         return re.search(r"(?<!\\)#", line)
-    if ext in SHELL | HASH or path.name == "Makefile":
+    if ext in HASH or path.name == "Makefile":
         return hash_comment(line, ext)
     raise ValueError(f"{path}: add comment rules or classify as data")
 
@@ -80,6 +183,10 @@ def findings(path, text):
         yield from rust_lines(text)
     elif path.suffix == ".py":
         yield from python_lines(text)
+    elif path.suffix == ".toml":
+        yield from toml_lines(text)
+    elif path.suffix in SHELL:
+        yield from shell_lines(text, path.suffix)
     else:
         for number, line in enumerate(text.splitlines(), 1):
             if line_comment(path, line):
