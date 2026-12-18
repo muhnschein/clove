@@ -1460,13 +1460,20 @@ where
             .map_err(|_| "resume have-bitfield is inconsistent".to_owned())?;
         let verified = Bitfield::from_bytes(&resume.verified, resume.num_pieces)
             .map_err(|_| "resume verified-bitfield is inconsistent".to_owned())?;
-        let rescan = have != verified;
-        if rescan {
+        let unconfirmed = have != verified;
+        if unconfirmed {
             eprintln!(
                 "cloved: {hex}: {} piece(s) were held but not confirmed on disk; verifying",
                 have.count().saturating_sub(verified.count())
             );
         }
+        let uncovered = !clove_core::storage::files_cover(&meta, &self.downloads_dir, &verified);
+        if uncovered {
+            eprintln!(
+                "cloved: {hex}: a file is missing or shorter than the pieces it held; verifying"
+            );
+        }
+        let rescan = unconfirmed || uncovered;
         self.torrents.insert(
             info_hash,
             Hosted {
@@ -2770,6 +2777,78 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn reopen_and_scan(data: &TempDir, info_hash: &[u8; 20]) -> (Registry<MockDialer>, bool) {
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let jobs = reopened.pending_scans();
+        let scanned = !jobs.is_empty();
+        if scanned {
+            assert_eq!(state_and_have(&mut reopened, info_hash).0, "verifying");
+        }
+        for job in jobs {
+            let result = job.run();
+            reopened
+                .finish_scan(&job, result)
+                .expect("the scan publishes");
+        }
+        (reopened, scanned)
+    }
+
+    #[test]
+    fn a_file_deleted_while_stopped_is_verified_not_seeded() {
+        let data = TempDir::new("deleted-while-stopped");
+        let (registry, info_hash) = hosted_with_data(&data, "deleted-while-stopped");
+        drop(registry);
+        fs::remove_file(data.0.join("downloads").join("deleted-while-stopped")).unwrap();
+
+        let (mut reopened, scanned) = reopen_and_scan(&data, &info_hash);
+        assert!(scanned, "a missing file must be verified at load");
+        assert_eq!(
+            state_and_have(&mut reopened, &info_hash),
+            ("waiting-for-router".to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn a_file_truncated_while_stopped_keeps_only_the_pieces_it_still_holds() {
+        let data = TempDir::new("truncated-while-stopped");
+        let (registry, info_hash) = hosted_with_data(&data, "truncated-while-stopped");
+        drop(registry);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(data.0.join("downloads").join("truncated-while-stopped"))
+            .unwrap();
+        file.set_len(u64::from(2 * BLOCK_LEN) + 1).unwrap();
+        drop(file);
+
+        let (mut reopened, scanned) = reopen_and_scan(&data, &info_hash);
+        assert!(scanned, "a short file must be verified at load");
+        assert_eq!(state_and_have(&mut reopened, &info_hash).1, 2);
+    }
+
+    #[test]
+    fn a_partial_download_whose_file_backs_its_pieces_is_not_rescanned() {
+        let data = TempDir::new("partial-backed");
+        let (content, bytes) = fixture("partial-backed");
+        let info_hash = {
+            let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+            fs::write(
+                data.0.join("downloads").join("partial-backed"),
+                &content[..BLOCK_LEN as usize],
+            )
+            .unwrap();
+            let info_hash = add_and_scan(&mut registry, &bytes);
+            assert_eq!(state_and_have(&mut registry, &info_hash).1, 1);
+            info_hash
+        };
+
+        let (mut reopened, scanned) = reopen_and_scan(&data, &info_hash);
+        assert!(
+            !scanned,
+            "a file long enough for its held pieces is trusted"
+        );
+        assert_eq!(state_and_have(&mut reopened, &info_hash).1, 1);
     }
 
     #[test]

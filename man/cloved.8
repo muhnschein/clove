@@ -74,6 +74,8 @@ State files are written with a temporary file, an
 .Xr fsync 2 ,
 and a rename, so a crash at any point leaves the previous state intact; the
 worst outcome is re-verification.
+A downloaded file deleted or cut short while the daemon was stopped is noticed
+at the next start, and its torrent is verified again before it seeds.
 .Pp
 There is no signal handler:
 .Dv SIGTERM
