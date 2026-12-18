@@ -334,10 +334,7 @@ impl Picker {
                     break;
                 }
                 let b = block as usize;
-                if prog.received[b] || skip(index, block) {
-                    continue;
-                }
-                if !endgame && prog.in_flight[b] > 0 {
+                if prog.received[b] || (!endgame && prog.in_flight[b] > 0) || skip(index, block) {
                     continue;
                 }
                 prog.in_flight[b] += 1;
