@@ -64,11 +64,13 @@ where
     budget: Arc<PeerBudget>,
     torrents: BTreeMap<[u8; 20], Hosted>,
     pending: BTreeMap<[u8; 20], PendingMagnet>,
+    next_generation: u64,
     network: Option<Network<D>>,
 }
 
 struct PendingMagnet {
     magnet: Magnet,
+    generation: u64,
     claimed: bool,
     progress: FetchProgress,
 }
@@ -356,6 +358,7 @@ where
             budget: PeerBudget::new(limits.peer_limit),
             torrents: BTreeMap::new(),
             pending: BTreeMap::new(),
+            next_generation: 0,
             network: None,
         };
         registry.load_all();
@@ -743,25 +746,38 @@ where
             uri.as_bytes(),
         )
         .map_err(AddError::Io)?;
+        self.insert_pending(magnet);
+        Ok(info_hash)
+    }
+
+    fn insert_pending(&mut self, magnet: Magnet) {
+        let generation = self.next_generation;
+        self.next_generation += 1;
         self.pending.insert(
-            info_hash,
+            magnet.info_hash,
             PendingMagnet {
                 magnet,
+                generation,
                 claimed: false,
                 progress: FetchProgress::default(),
             },
         );
-        Ok(info_hash)
     }
 
-    pub(crate) fn claim_fetch(&mut self, info_hash: &[u8; 20]) -> bool {
+    pub(crate) fn claim_fetch(&mut self, info_hash: &[u8; 20]) -> Option<u64> {
         match self.pending.get_mut(info_hash) {
             Some(pending) if !pending.claimed => {
                 pending.claimed = true;
-                true
+                Some(pending.generation)
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    fn owned_pending(&self, info_hash: &[u8; 20], generation: u64) -> Option<&PendingMagnet> {
+        self.pending
+            .get(info_hash)
+            .filter(|pending| pending.generation == generation)
     }
 
     pub(crate) fn pending_hashes(&self) -> Vec<[u8; 20]> {
@@ -784,10 +800,15 @@ where
     pub(crate) fn note_fetch_round(
         &mut self,
         info_hash: &[u8; 20],
+        generation: u64,
         rounds: u32,
         round: &crate::FetchRound,
     ) {
-        if let Some(pending) = self.pending.get_mut(info_hash) {
+        if let Some(pending) = self
+            .pending
+            .get_mut(info_hash)
+            .filter(|pending| pending.generation == generation)
+        {
             pending.progress = FetchProgress {
                 rounds,
                 peers_known: round.peers_returned,
@@ -803,8 +824,12 @@ where
         clippy::option_option,
         reason = "the two Nones mean different things: gone vs. not-yet"
     )]
-    pub(crate) fn fetch_context(&self, info_hash: &[u8; 20]) -> Option<Option<FetchContext<D>>> {
-        let pending = self.pending.get(info_hash)?;
+    pub(crate) fn fetch_context(
+        &self,
+        info_hash: &[u8; 20],
+        generation: u64,
+    ) -> Option<Option<FetchContext<D>>> {
+        let pending = self.owned_pending(info_hash, generation)?;
         Some(self.network.as_ref().map(|network| FetchContext {
             trackers: pending.magnet.trackers.clone(),
             dialer: network.dialer.clone(),
@@ -817,12 +842,16 @@ where
     pub(crate) fn complete_magnet(
         &mut self,
         info_hash: &[u8; 20],
+        generation: u64,
         torrent_bytes: &[u8],
-    ) -> Result<ScanJob, AddError> {
+    ) -> Result<Option<ScanJob>, AddError> {
+        if self.owned_pending(info_hash, generation).is_none() {
+            return Ok(None);
+        }
         let (_, job) = self.add_torrent(torrent_bytes, AddOptions::default())?;
         self.pending.remove(info_hash);
         let _ = fs::remove_file(self.state_dir.join(format!("{}.magnet", hex(info_hash))));
-        Ok(job)
+        Ok(Some(job))
     }
 
     pub(crate) fn set_paused(
@@ -1067,14 +1096,7 @@ where
             let _ = fs::remove_file(path);
             return Ok(());
         }
-        self.pending.insert(
-            magnet.info_hash,
-            PendingMagnet {
-                magnet,
-                claimed: false,
-                progress: FetchProgress::default(),
-            },
-        );
+        self.insert_pending(magnet);
         Ok(())
     }
 
@@ -1733,13 +1755,17 @@ mod tests {
             hex(&info_hash)
         );
         registry.add_magnet(&uri).unwrap();
-        let ctx = registry.fetch_context(&info_hash).unwrap().unwrap();
+        let generation = registry.claim_fetch(&info_hash).unwrap();
+        let ctx = registry
+            .fetch_context(&info_hash, generation)
+            .unwrap()
+            .unwrap();
         let (found, round) = crate::try_fetch_round(&ctx, info_hash, true);
         assert!(
             found.is_none(),
             "an unresolvable tracker yields no metadata"
         );
-        registry.note_fetch_round(&info_hash, 1, &round);
+        registry.note_fetch_round(&info_hash, generation, 1, &round);
 
         let error = round.last_error.expect("a failed round records its reason");
         assert!(
@@ -1815,17 +1841,23 @@ mod tests {
             hex(&info_hash)
         );
         assert_eq!(registry.add_magnet(&uri).unwrap(), info_hash);
-        assert!(registry.claim_fetch(&info_hash));
-        assert!(!registry.claim_fetch(&info_hash), "claim is once-only");
+        let generation = registry.claim_fetch(&info_hash).unwrap();
+        assert!(
+            registry.claim_fetch(&info_hash).is_none(),
+            "claim is once-only"
+        );
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut rounds = 0;
         loop {
             assert!(Instant::now() < deadline, "metadata fetch did not finish");
-            let ctx = registry.fetch_context(&info_hash).unwrap().unwrap();
+            let ctx = registry
+                .fetch_context(&info_hash, generation)
+                .unwrap()
+                .unwrap();
             rounds += 1;
             let (found, round) = crate::try_fetch_round(&ctx, info_hash, true);
-            registry.note_fetch_round(&info_hash, rounds, &round);
+            registry.note_fetch_round(&info_hash, generation, rounds, &round);
             let listed = registry.list();
             let pending = listed
                 .as_array()
@@ -1842,14 +1874,17 @@ mod tests {
                 );
             }
             if let Some(bytes) = found {
-                let job = registry.complete_magnet(&info_hash, &bytes).unwrap();
+                let job = registry
+                    .complete_magnet(&info_hash, generation, &bytes)
+                    .unwrap()
+                    .expect("the fetch still owns the magnet");
                 let scanned = job.run();
                 registry.finish_scan(&job, scanned).unwrap();
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(registry.fetch_context(&info_hash).is_none());
+        assert!(registry.fetch_context(&info_hash, generation).is_none());
 
         let deadline = Instant::now() + Duration::from_secs(20);
         while first_progress(&mut registry) < 1.0 {
@@ -2045,11 +2080,15 @@ mod tests {
             hex(&info_hash)
         );
         registry.add_magnet(&uri).unwrap();
-        let ctx = registry.fetch_context(&info_hash).unwrap().unwrap();
+        let generation = registry.claim_fetch(&info_hash).unwrap();
+        let ctx = registry
+            .fetch_context(&info_hash, generation)
+            .unwrap()
+            .unwrap();
         let (found, round) = crate::try_fetch_round(&ctx, info_hash, true);
         assert!(found.is_none(), "there was nobody to fetch from");
         assert_eq!(round.peers_tried, 1, "the peer was dialed");
-        registry.note_fetch_round(&info_hash, 1, &round);
+        registry.note_fetch_round(&info_hash, generation, 1, &round);
 
         let error = round
             .last_error
@@ -2069,6 +2108,97 @@ mod tests {
     }
 
     #[test]
+    fn a_magnet_removed_during_its_fetch_stays_removed() {
+        let data = TempDir::new("remove-mid-fetch");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (_, bytes) = fixture("removed-mid-fetch");
+        let info_hash = MetaInfo::parse(&bytes).unwrap().info_hash.0;
+        registry
+            .add_magnet(&format!("magnet:?xt=urn:btih:{}", hex(&info_hash)))
+            .unwrap();
+        let generation = registry.claim_fetch(&info_hash).unwrap();
+        registry.remove(&info_hash, false).unwrap();
+
+        assert!(
+            registry
+                .complete_magnet(&info_hash, generation, &bytes)
+                .unwrap()
+                .is_none(),
+            "a late fetch result was accepted after removal"
+        );
+        assert_eq!(registry.count(), 0, "the removed torrent came back");
+        assert!(registry.pending_hashes().is_empty());
+        assert!(
+            !data
+                .0
+                .join(format!("state/{}.torrent", hex(&info_hash)))
+                .exists(),
+            "the removed torrent's metainfo was persisted"
+        );
+        let reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(reopened.count(), 0, "the removed torrent loads on restart");
+        assert!(reopened.pending_hashes().is_empty());
+    }
+
+    #[test]
+    fn a_stale_fetch_cannot_touch_a_readded_magnet() {
+        let data = TempDir::new("readd-mid-fetch");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (_, bytes) = fixture("readded-mid-fetch");
+        let info_hash = MetaInfo::parse(&bytes).unwrap().info_hash.0;
+        let uri = format!("magnet:?xt=urn:btih:{}", hex(&info_hash));
+        registry.add_magnet(&uri).unwrap();
+        let stale = registry.claim_fetch(&info_hash).unwrap();
+        registry.remove(&info_hash, false).unwrap();
+        registry.add_magnet(&uri).unwrap();
+        let current = registry
+            .claim_fetch(&info_hash)
+            .expect("the re-added magnet is claimable");
+        assert_ne!(stale, current);
+
+        assert!(
+            registry.fetch_context(&info_hash, stale).is_none(),
+            "the stale fetch was told to keep going"
+        );
+        assert!(registry.fetch_context(&info_hash, current).is_some());
+
+        let round = crate::FetchRound {
+            last_error: Some("stale round".to_owned()),
+            ..crate::FetchRound::default()
+        };
+        registry.note_fetch_round(&info_hash, stale, 7, &round);
+        let listed = registry.list();
+        let entry = listed
+            .as_array()
+            .and_then(|items| items.first().cloned())
+            .expect("the re-added magnet is listed");
+        assert_eq!(entry.get("fetch_rounds").and_then(Value::as_u64), Some(0));
+        assert!(
+            entry.get("last_error").is_none(),
+            "the stale fetch wrote the re-added magnet's progress"
+        );
+
+        assert!(
+            registry
+                .complete_magnet(&info_hash, stale, &bytes)
+                .unwrap()
+                .is_none(),
+            "the stale fetch completed the re-added magnet"
+        );
+        assert_eq!(registry.count(), 0);
+        assert_eq!(registry.pending_hashes(), vec![info_hash]);
+
+        let job = registry
+            .complete_magnet(&info_hash, current, &bytes)
+            .unwrap()
+            .expect("the current fetch owns the magnet");
+        let scanned = job.run();
+        registry.finish_scan(&job, scanned).unwrap();
+        assert_eq!(registry.count(), 1);
+        assert!(registry.pending_hashes().is_empty());
+    }
+
+    #[test]
     fn a_failed_promotion_leaves_the_magnet_recoverable() {
         let data = TempDir::new("promote-fail");
         let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
@@ -2077,10 +2207,11 @@ mod tests {
             .expect("add magnet");
         let magnet_path = data.0.join(format!("state/{}.magnet", hex(&info_hash)));
         assert!(magnet_path.is_file(), "the magnet was persisted");
+        let generation = registry.claim_fetch(&info_hash).unwrap();
 
         assert!(
             registry
-                .complete_magnet(&info_hash, b"not a torrent")
+                .complete_magnet(&info_hash, generation, b"not a torrent")
                 .is_err(),
             "rubbish must not promote"
         );
@@ -2152,8 +2283,9 @@ mod tests {
         registry
             .add_magnet(&format!("magnet:?xt=urn:btih:{}", hex(&second_hash)))
             .expect("add magnet");
+        let generation = registry.claim_fetch(&second_hash).unwrap();
         assert!(matches!(
-            registry.complete_magnet(&second_hash, &second),
+            registry.complete_magnet(&second_hash, generation, &second),
             Err(AddError::NameClash(_))
         ));
         assert_eq!(registry.pending_hashes(), vec![second_hash]);
