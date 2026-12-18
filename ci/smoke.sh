@@ -400,6 +400,19 @@ blocks=$(stat -c '%b' "$laid_out")
 kill "$pre_pid" 2>/dev/null
 wait "$pre_pid" 2>/dev/null || true
 
+echo "smoke: bash completion of add"
+comp_dir="$work/completion"
+mkdir -p "$comp_dir"
+: >"$comp_dir/two words.torrent"
+"$clove" completions bash >"$work/clove.bash" || fail "completions bash failed"
+complete_add() {
+    (cd "$comp_dir" && bash -c '. "$1"; COMP_WORDS=(clove add "$2"); COMP_CWORD=2; _clove; printf "%s|" "${COMPREPLY[@]}"' sh "$work/clove.bash" "$1")
+}
+got=$(complete_add tw)
+[ "$got" = "two words.torrent|" ] || fail "a filename with spaces completed as: $got"
+got=$(complete_add --)
+[ "$got" = "--paused|--sequential|" ] || fail "add options completed as: $got"
+
 echo "smoke: token file is 0600"
 mode=$(stat -c '%a' "$XDG_DATA_HOME/clove/token")
 [ "$mode" = "600" ] || fail "token mode is $mode, expected 600"

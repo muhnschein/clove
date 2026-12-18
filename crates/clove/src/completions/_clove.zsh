@@ -7,7 +7,7 @@ _clove() {
         command) _describe 'clove command' cmds ;;
         args)
             case $words[1] in
-                add) _files ;;
+                add) _arguments '--paused[add it stopped]' '--sequential[pick pieces in file order]' '*:torrent file:_files' ;;
                 completions) _values 'shell' bash zsh fish ;;
                 sequential) [[ $CURRENT -eq 3 ]] && _values 'setting' on off ;;
                 remove) _values 'flag' --all --data ;;

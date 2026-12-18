@@ -362,13 +362,17 @@ fn human_duration(secs: u64) -> String {
     }
 }
 
+const ADD_OPTIONS: [(&str, &str); 2] = [("--paused", "paused=1"), ("--sequential", "sequential=1")];
+
 fn cmd_add(where_: &Where, operands: &[String]) -> Result<(), Fail> {
     let mut target: Option<&String> = None;
     let mut flags: Vec<&str> = Vec::new();
     for op in operands {
+        if let Some((_, query)) = ADD_OPTIONS.iter().find(|(option, _)| option == op) {
+            flags.push(query);
+            continue;
+        }
         match op.as_str() {
-            "--paused" => flags.push("paused=1"),
-            "--sequential" => flags.push("sequential=1"),
             other if other.starts_with("--") => {
                 return Err(Fail::Usage(format!("unexpected option {other:?}")));
             }
@@ -1838,6 +1842,31 @@ mod tests {
         assert!(matches!(resolve(&missing), Err(Fail::Usage(_))));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn add_branch(script: &str) -> &str {
+        let start = script.find("add)").expect("an add branch");
+        let branch = &script[start..];
+        &branch[..branch.find(";;").expect("the add branch ends")]
+    }
+
+    #[test]
+    fn every_completion_script_offers_the_add_options() {
+        let bash = add_branch(include_str!("completions/clove.bash"));
+        let zsh = add_branch(include_str!("completions/_clove.zsh"));
+        let fish: Vec<&str> = include_str!("completions/clove.fish")
+            .lines()
+            .filter(|line| line.contains("__fish_seen_subcommand_from add'"))
+            .collect();
+        for (option, _) in ADD_OPTIONS {
+            assert!(bash.contains(option), "bash completion lacks add {option}");
+            assert!(zsh.contains(option), "zsh completion lacks add {option}");
+            let long = format!(" -l {} ", option.trim_start_matches("--"));
+            assert!(
+                fish.iter().any(|line| line.contains(&long)),
+                "fish completion lacks add {option}"
+            );
+        }
     }
 
     fn invoke(args: &[&str]) -> Result<(), Fail> {
