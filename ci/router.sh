@@ -319,7 +319,7 @@ if [ "$trace" = yes ]; then
     analyze_trace "$work/trace.txt" || exit 1
 fi
 
-creates_before=$(grep -c "command: SESSION CREATE" "$work/sam.log")
+creates_before=$(grep -c "session reuses the saved key:" "$work/sam.log")
 if [ "$trace" = yes ]; then
     strace -D -f -n -qq -o "$work/restart-trace.txt" -s 200 "$cloved" >"$work/restart.log" 2>&1 &
 else
@@ -341,11 +341,10 @@ if [ "$trace" = yes ]; then
     analyze_trace "$work/restart-trace.txt" || exit 1
 fi
 
-create=$(grep "command: SESSION CREATE" "$work/sam.log" | sed -n "$((creates_before + 1))p")
-case $create in
-*DESTINATION=TRANSIENT*) fail "the restarted daemon asked for a new identity instead of its saved key" ;;
-*DESTINATION=?*) ;;
-*) fail "the restarted daemon sent no SESSION CREATE with a destination: $create" ;;
+reused=$(grep "session reuses the saved key:" "$work/sam.log" | sed -n "$((creates_before + 1))p")
+case $reused in
+*key:\ True) ;;
+*) fail "the restarted daemon did not offer its saved key: ${reused:-no SESSION CREATE}" ;;
 esac
 grep -qF "$marker" "$key_file" || fail "the restart replaced destination.key"
 echo "router: restart kept the saved identity"
