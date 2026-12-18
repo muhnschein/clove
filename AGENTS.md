@@ -109,3 +109,11 @@ Every added or changed test, before push:
 - Lead with result. Say what was verified, what wasn't, what is guess.
 - Non-green step → name it and why. Never hide.
 - Bug report → search GitHub issues first, link match.
+- New bug found, any task → file GitHub issue, label `bug`. Only if regular user is reasonably likely to hit it; absolute edge case → drop. Already filed → link it. Suspected vulnerability → private reporting (`SECURITY.md`), never issue.
+- Issue title: user-visible symptom, plain words. Body, in order:
+  - **Where**: permalinks at commit SHA, line ranges.
+  - **Cause**: root cause, mechanism.
+  - **Effect**: what user sees.
+  - **Fix**: proposed fix, minimal.
+  - **Reproduce**: failing test (file, commit, failure output) as code block; then real-tool steps. Say what wasn't tried.
+- Issue scrubbed like evidence (see "Device tests" privacy).
