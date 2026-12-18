@@ -3,7 +3,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clove_core::config::{Config, Defaults};
+use clove_core::config::{Config, Defaults, read_config_file};
 use clove_core::http::{self, Request};
 use clove_core::json::{self, Value};
 use i2pnet::api;
@@ -970,11 +970,11 @@ fn human_size(bytes: u64) -> String {
 fn resolve(where_: &Where) -> Result<(PathBuf, String), Fail> {
     let defaults = Defaults::from_env().map_err(|e| Fail::Failed(e.to_string()))?;
     let text = match &where_.config {
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|e| Fail::Usage(format!("reading {}: {e}", path.display())))?,
-        None => std::fs::read_to_string(defaults.config_path()).unwrap_or_default(),
+        Some(path) => read_config_file(path, true).map_err(Fail::Usage)?,
+        None => read_config_file(&defaults.config_path(), false).map_err(Fail::Failed)?,
     };
-    let config = Config::parse(&text, &defaults).map_err(|e| Fail::Failed(e.to_string()))?;
+    let config = Config::parse(text.as_deref().unwrap_or(""), &defaults)
+        .map_err(|e| Fail::Failed(e.to_string()))?;
     let socket = where_.socket.clone().unwrap_or(config.api_socket);
     let token_path = config.data_dir.join("token");
     let token = std::fs::read_to_string(&token_path)

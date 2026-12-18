@@ -22,6 +22,14 @@ from a sane default, never to enable basic function: a fresh install against a
 default-configured local router downloads a torrent with no configuration
 written at all.
 .Pp
+Failing to read the default file for any reason but its absence, such as a
+permission error or a directory in its place, stops
+.Xr cloved 8
+and
+.Xr clove 1
+with an error naming the file, as for a file named with
+.Fl c .
+.Pp
 The format is one
 .Ar key value
 pair per line.
@@ -43,9 +51,14 @@ Address of the router's SAMv3 bridge.
 Default:
 .Pa 127.0.0.1:7656 .
 .Pp
-The address must be loopback
-.Pq Pa 127.0.0.1 , Pa localhost , Pa [::1] .
+The address must be IPv4 loopback
+.Pq Pa 127.0.0.1 No or Pa localhost ,
+and clove always dials
+.Pa 127.0.0.1 .
 A non-loopback address is refused, and no override accepts one.
+An IPv6 address such as
+.Pa [::1]
+is refused too: a router listening only on IPv6 loopback is unreachable.
 .Pp
 A unix-socket path is refused: clove speaks SAM over TCP only, and accepting
 a path it could not dial meant
@@ -239,7 +252,12 @@ torrent_peer_limit 12
 .Ed
 .Pp
 A system-wide instance with a fixed socket path, so a service manager and its
-users agree on where to find it:
+users agree on where to find it.
+A system-wide
+.Nm make Cm install
+writes this file to
+.Pa /etc/clove/clove.conf
+for the system unit and keeps an existing one:
 .Bd -literal -offset indent
 data_dir /var/lib/clove
 api_socket /run/clove/clove.sock

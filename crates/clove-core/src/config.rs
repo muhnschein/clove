@@ -1,5 +1,6 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SAM_ADDRESS: &str = "127.0.0.1:7656";
 
@@ -43,6 +44,14 @@ impl Defaults {
     #[must_use]
     pub fn config_path(&self) -> PathBuf {
         self.config_home.join("clove/clove.conf")
+    }
+}
+
+pub fn read_config_file(path: &Path, must_exist: bool) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !must_exist => Ok(None),
+        Err(e) => Err(format!("reading {}: {e}", path.display())),
     }
 }
 
@@ -362,6 +371,9 @@ fn unsupported_sam_transport(value: &str) -> Option<&'static str> {
     if value.starts_with('/') {
         return Some("a unix-socket SAM address is not supported; use host:port");
     }
+    if value.starts_with('[') {
+        return Some("an IPv6 SAM address is not supported");
+    }
     if !is_loopback_sam(value) {
         return Some("a remote SAM bridge is not supported");
     }
@@ -373,7 +385,7 @@ fn is_loopback_sam(value: &str) -> bool {
         return true;
     }
     match value.rsplit_once(':') {
-        Some((host, _)) => matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
+        Some((host, _)) => matches!(host, "127.0.0.1" | "localhost"),
         None => false,
     }
 }
@@ -636,10 +648,64 @@ preallocate yes
             }
         );
 
-        for addr in ["127.0.0.1:7656", "localhost:7656", "[::1]:7656"] {
+        for addr in ["[::1]:7656", "[::ffff:127.0.0.1]:7656", "[::]:7656"] {
+            let text = format!("sam_address {addr}\n");
+            assert_eq!(
+                Config::parse(&text, &d).unwrap_err(),
+                Error::Line {
+                    line: 1,
+                    problem: Problem::UnsupportedSamTransport(
+                        "an IPv6 SAM address is not supported"
+                    )
+                },
+                "{addr}"
+            );
+        }
+
+        for addr in ["127.0.0.1:7656", "localhost:7656"] {
             let text = format!("sam_address {addr}\n");
             assert!(Config::parse(&text, &d).is_ok(), "rejected {addr}");
         }
         assert!(Config::parse("sam_address 127.0.0.2:7656\n", &d).is_err());
+    }
+
+    #[test]
+    fn only_an_absent_default_config_file_reads_as_none() {
+        let root = std::env::temp_dir().join(format!("clove-config-read-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let absent = root.join("absent.conf");
+        assert_eq!(read_config_file(&absent, false), Ok(None));
+        let err = read_config_file(&absent, true).unwrap_err();
+        assert!(
+            err.starts_with(&format!("reading {}: ", absent.display())),
+            "{err}"
+        );
+
+        let empty = root.join("empty.conf");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(read_config_file(&empty, false), Ok(Some(String::new())));
+
+        let text = root.join("text.conf");
+        std::fs::write(&text, "ephemeral yes\n").unwrap();
+        assert_eq!(
+            read_config_file(&text, false),
+            Ok(Some("ephemeral yes\n".to_owned()))
+        );
+
+        let directory = root.join("dir.conf");
+        std::fs::create_dir(&directory).unwrap();
+        let not_utf8 = root.join("latin1.conf");
+        std::fs::write(&not_utf8, b"data_dir /srv/caf\xe9\n").unwrap();
+        let under_file = text.join("clove.conf");
+        for path in [&directory, &not_utf8, &under_file] {
+            for must_exist in [false, true] {
+                let err = read_config_file(path, must_exist).unwrap_err();
+                assert!(
+                    err.starts_with(&format!("reading {}: ", path.display())),
+                    "{err}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
