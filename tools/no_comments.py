@@ -68,13 +68,9 @@ def hash_comment(line, suffix):
 
 
 def heredoc_body(lines, start, heredoc):
-    end = start
-    while end < len(lines):
-        line = lines[end].lstrip("\t") if heredoc[1] else lines[end]
-        if line == heredoc[3]:
-            break
-        end += 1
-    return lines[start:end], end + 1
+    body = [line.lstrip("\t") for line in lines[start:]] if heredoc[1] else lines[start:]
+    end = body.index(heredoc[3]) if heredoc[3] in body else len(body)
+    return body[:end], start + end + 1
 
 
 def shell_lines(text, suffix):

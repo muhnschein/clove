@@ -81,8 +81,11 @@ class CommentTests(unittest.TestCase):
             ("cat <<-EOF > conf\n\tvalue # note\n\tEOF\necho \"a\n# b\"\n", [2]),
             ("cat <<EOF\nEOF \nx\nEOF\necho \"a\n# b\"\n", []),
             ("cat <<< '# here' # trailing\n", [1]),
+            ("python3 - <<-'PY'\n\tif True:\n\t    print(1)\n\tPY\n", []),
+            ("python3 - <<-'PY'\n\t\"\"\"doc\"\"\"\n\tprint(1)\n\tPY\necho \"a\n# b\"\n", [2]),
             ('cat <<<word\necho "a\n# b"\n', []),
-            ("cat <<EOF\nx\n# open", [3]),
+            ("cat <<EOF\na b # note\nEOF\n", [2]),
+            ("cat <<EOF\na\nb \"\n# open\"", [4]),
         )
         for text, expected in cases:
             with self.subTest(text=text):

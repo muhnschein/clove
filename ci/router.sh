@@ -30,7 +30,8 @@ def unavailable_outside(number):
 lines = open(sys.argv[1], errors="replace").read().splitlines()
 call = re.compile(r"^(?:\[pid\s+\d+\]\s*|\d+\s+)?\[\s*(\d+)\]\s*([a-z0-9_]+)\(")
 
-cut = next((i for i, l in enumerate(lines) if "seccomp(SECCOMP_SET_MODE_FILTER" in l), None)
+installed = re.compile(r"seccomp\(SECCOMP_SET_MODE_FILTER\b.*\)\s*=\s*0$")
+cut = next((i for i, l in enumerate(lines) if installed.search(l)), None)
 if cut is None:
     print("router: FAIL: the filter was never installed in this trace", file=sys.stderr)
     sys.exit(1)
@@ -92,6 +93,8 @@ self_test() {
     }
     installed='1  [317] seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, {len=1}) = 0'
     printf '1  [%s] getppid() = 1\n' "$nr" >"$tmp/unfiltered.txt"
+    printf '%s\n1  [%s] getppid() = 1\n' "${installed% = 0} = -1 EPERM (Operation not permitted)" "$nr" \
+        >"$tmp/failed-install.txt"
     printf '%s\n1  [%s] getppid() = 1\n' "$installed" "$nr" >"$tmp/clean.txt"
     printf '%s\n1  [%s] getppid() = -1 EPERM (Operation not permitted)\n' "$installed" "$nr" >"$tmp/eperm.txt"
     printf '%s\n1  [%s] getppid() = -1 ENOSYS (Function not implemented)\n' "$installed" "$nr" >"$tmp/enosys.txt"
@@ -137,6 +140,7 @@ PY
     }
 
     expect 1 "a trace with no filter" "never installed" analyze_trace "$tmp/unfiltered.txt"
+    expect 1 "a trace whose filter install failed" "never installed" analyze_trace "$tmp/failed-install.txt"
     expect 0 "a trace with no refusals" "permits every call" analyze_trace "$tmp/clean.txt"
     expect 1 "an EPERM refusal" "getppid EPERM x1" analyze_trace "$tmp/eperm.txt"
     expect 1 "an ENOSYS refusal of a call this system has" "getppid ENOSYS x1" \
