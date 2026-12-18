@@ -2,6 +2,164 @@
 set -u
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+
+analyze_trace() {
+    python3 - "$1" <<'PY'
+import ctypes, errno, os, re, signal, sys
+from collections import Counter
+
+
+def unavailable_outside(number):
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read)
+        signal.alarm(5)
+        libc = ctypes.CDLL(None, use_errno=True)
+        result = libc.syscall(ctypes.c_long(number), *[ctypes.c_long(-1)] * 6)
+        os.write(write, str(ctypes.get_errno() if result == -1 else 0).encode())
+        os._exit(0)
+    os.close(write)
+    with os.fdopen(read) as pipe:
+        reported = pipe.read()
+    os.waitpid(pid, 0)
+    return reported == str(errno.ENOSYS)
+
+
+lines = open(sys.argv[1], errors="replace").read().splitlines()
+call = re.compile(r"^(?:\[pid\s+\d+\]\s*|\d+\s+)?\[\s*(\d+)\]\s*([a-z0-9_]+)\(")
+
+cut = next((i for i, l in enumerate(lines) if "seccomp(SECCOMP_SET_MODE_FILTER" in l), None)
+if cut is None:
+    print("router: FAIL: the filter was never installed in this trace", file=sys.stderr)
+    sys.exit(1)
+
+refused = re.compile(r"=\s*-1\s+(ENOSYS|EPERM)")
+
+seen, denied, numbers = Counter(), Counter(), {}
+for line in lines[cut + 1:]:
+    m = call.match(line)
+    if not m:
+        continue
+    name = m.group(2)
+    seen[name] += 1
+    result = refused.search(line)
+    if result:
+        denied[name, result.group(1)] += 1
+        numbers[name] = int(m.group(1))
+
+for name, n in sorted(seen.items()):
+    print(f"  {name:20} {n:7}")
+print(f"  ({len(seen)} distinct, filter installed at trace line {cut})")
+
+for name, code in sorted(denied):
+    if code == "ENOSYS" and unavailable_outside(numbers[name]):
+        print(f"router: {name} gets ENOSYS outside the daemon too; this system lacks it, not counted")
+        del denied[name, code]
+
+if denied:
+    print(
+        "router: FAIL: the filter refused calls the daemon actually makes: "
+        + ", ".join(f"{n} {e} x{c}" for (n, e), c in sorted(denied.items())),
+        file=sys.stderr,
+    )
+    print(
+        "  Add them to ALLOWED in crates/cloved/src/sandbox.rs, with a reason, "
+        "or widen the rule in argument_restricted() that refused the arguments, "
+        "or stop making them.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print("router: the filter permits every call the daemon made")
+PY
+}
+
+self_test() {
+    command -v python3 >/dev/null 2>&1 && command -v strace >/dev/null 2>&1 || {
+        echo "router: SKIP --self-test (needs python3 and strace)"
+        return 0
+    }
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf "$tmp"' EXIT
+    strace -n -qq -e trace=getppid,close -o "$tmp/probe.txt" \
+        python3 -c 'import os; os.getppid(); os.close(os.dup(0))'
+    nr=$(sed -n 's/^\[ *\([0-9]*\)\] getppid(.*/\1/p' "$tmp/probe.txt")
+    close_nr=$(sed -n 's/^\[ *\([0-9]*\)\] close(.*/\1/p' "$tmp/probe.txt" | head -n 1)
+    [ -n "$nr" ] && [ -n "$close_nr" ] || {
+        echo "router: self-test: strace did not number getppid and close: $(cat "$tmp/probe.txt")" >&2
+        return 1
+    }
+    installed='1  [317] seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, {len=1}) = 0'
+    printf '1  [%s] getppid() = 1\n' "$nr" >"$tmp/unfiltered.txt"
+    printf '%s\n1  [%s] getppid() = 1\n' "$installed" "$nr" >"$tmp/clean.txt"
+    printf '%s\n1  [%s] getppid() = -1 EPERM (Operation not permitted)\n' "$installed" "$nr" >"$tmp/eperm.txt"
+    printf '%s\n1  [%s] getppid() = -1 ENOSYS (Function not implemented)\n' "$installed" "$nr" >"$tmp/enosys.txt"
+    printf '%s\n1  [%s] close(3) = -1 ENOSYS (Function not implemented)\n' "$installed" "$close_nr" >"$tmp/close.txt"
+
+    status=0
+    expect() {
+        want=$1
+        what=$2
+        says=$3
+        shift 3
+        "$@" >"$tmp/out" 2>&1
+        got=$?
+        if [ "$got" -ne "$want" ] || ! grep -q "$says" "$tmp/out"; then
+            echo "router: self-test: $what: exit $got, expected $want and '$says': $(cat "$tmp/out")" >&2
+            status=1
+        fi
+    }
+    lacking() {
+        python3 - "$nr" "$root/ci/router.sh" --analyze "$1" <<'PY'
+import ctypes, os, struct, sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+program = b"".join([
+    struct.pack("HBBI", 0x20, 0, 0, 0),
+    struct.pack("HBBI", 0x15, 0, 1, int(sys.argv[1])),
+    struct.pack("HBBI", 0x06, 0, 0, 0x00050000 | 38),
+    struct.pack("HBBI", 0x06, 0, 0, 0x7FFF0000),
+])
+buffer = ctypes.create_string_buffer(program)
+
+
+class Program(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+
+filter_program = Program(len(program) // 8, ctypes.cast(buffer, ctypes.c_void_p))
+if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, ctypes.byref(filter_program), 0, 0):
+    sys.exit(f"cannot install the test filter: {os.strerror(ctypes.get_errno())}")
+os.execvp("sh", ["sh", *sys.argv[2:]])
+PY
+    }
+
+    expect 1 "a trace with no filter" "never installed" analyze_trace "$tmp/unfiltered.txt"
+    expect 0 "a trace with no refusals" "permits every call" analyze_trace "$tmp/clean.txt"
+    expect 1 "an EPERM refusal" "getppid EPERM x1" analyze_trace "$tmp/eperm.txt"
+    expect 1 "an ENOSYS refusal of a call this system has" "getppid ENOSYS x1" \
+        analyze_trace "$tmp/enosys.txt"
+    expect 1 "an ENOSYS refusal of a call that fails here for its arguments" "close ENOSYS x1" \
+        analyze_trace "$tmp/close.txt"
+    expect 0 "an ENOSYS refusal of a call this system lacks" "this system lacks it" \
+        lacking "$tmp/enosys.txt"
+    expect 1 "an EPERM refusal of a call this system lacks" "getppid EPERM x1" \
+        lacking "$tmp/eperm.txt"
+    [ "$status" -eq 0 ] && echo "router: self-test ok"
+    return "$status"
+}
+
+case "${1:-}" in
+--analyze)
+    analyze_trace "$2"
+    exit
+    ;;
+--self-test)
+    self_test
+    exit
+    ;;
+esac
+
 cloved="$root/target/debug/cloved"
 clove="$root/target/debug/clove"
 [ -x "$cloved" ] && [ -x "$clove" ] || {
@@ -67,7 +225,7 @@ sam_pid=$!
 sleep 0.5
 
 if [ "$trace" = yes ]; then
-    strace -D -f -qq -o "$work/trace.txt" -s 200 "$cloved" >"$work/daemon.log" 2>&1 &
+    strace -D -f -n -qq -o "$work/trace.txt" -s 200 "$cloved" >"$work/daemon.log" 2>&1 &
 else
     "$cloved" >"$work/daemon.log" 2>&1 &
 fi
@@ -141,48 +299,7 @@ daemon_pid=""
 
 if [ "$trace" = yes ]; then
     echo "router: --- post-init syscalls ---"
-    python3 - "$work/trace.txt" <<'PY' || exit 1
-import re, sys
-from collections import Counter
-
-lines = open(sys.argv[1], errors="replace").read().splitlines()
-call = re.compile(r"^(?:\[pid\s+\d+\]\s*|\d+\s+)?([a-z0-9_]+)\(")
-
-cut = next((i for i, l in enumerate(lines) if "seccomp(SECCOMP_SET_MODE_FILTER" in l), None)
-if cut is None:
-    print("router: FAIL: the filter was never installed in this trace", file=sys.stderr)
-    sys.exit(1)
-
-refused = re.compile(r"=\s*-1\s+(?:ENOSYS|EPERM)")
-
-seen, denied = Counter(), Counter()
-for line in lines[cut + 1:]:
-    m = call.match(line)
-    if not m:
-        continue
-    seen[m.group(1)] += 1
-    if refused.search(line):
-        denied[m.group(1)] += 1
-
-for name, n in sorted(seen.items()):
-    print(f"  {name:20} {n:7}")
-print(f"  ({len(seen)} distinct, filter installed at trace line {cut})")
-
-if denied:
-    print(
-        "router: FAIL: the filter refused calls the daemon actually makes: "
-        + ", ".join(f"{n} x{c}" for n, c in sorted(denied.items())),
-        file=sys.stderr,
-    )
-    print(
-        "  Add them to ALLOWED in crates/cloved/src/sandbox.rs, with a reason, "
-        "or widen the rule in argument_restricted() that refused the arguments, "
-        "or stop making them.",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-print("router: the filter permits every call the daemon made")
-PY
+    analyze_trace "$work/trace.txt" || exit 1
 fi
 
 echo "router: ok"
