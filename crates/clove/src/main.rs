@@ -151,7 +151,7 @@ fn expand(
     refs: &[String],
     all: bool,
     with_pending: bool,
-) -> Result<Vec<String>, Fail> {
+) -> Result<Vec<Result<String, Fail>>, Fail> {
     if !all {
         if refs.is_empty() {
             return Err(Fail::Usage(format!(
@@ -164,7 +164,7 @@ fn expand(
         if refs.iter().any(|r| is_index(r)) {
             return resolve_indices(socket, token, refs);
         }
-        return Ok(refs.to_vec());
+        return Ok(refs.iter().cloned().map(Ok).collect());
     }
     if !refs.is_empty() {
         return Err(Fail::Usage(
@@ -175,7 +175,10 @@ fn expand(
     let items = listed
         .as_array()
         .ok_or_else(|| Fail::Failed("daemon did not return a torrent list".to_owned()))?;
-    Ok(listed_targets(items, with_pending))
+    Ok(listed_targets(items, with_pending)
+        .into_iter()
+        .map(Ok)
+        .collect())
 }
 
 fn listed_targets(items: &[Value], with_pending: bool) -> Vec<String> {
@@ -216,34 +219,42 @@ fn is_index(reference: &str) -> bool {
         && reference.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn resolve_indices(socket: &Path, token: &str, refs: &[String]) -> Result<Vec<String>, Fail> {
+fn resolve_indices(
+    socket: &Path,
+    token: &str,
+    refs: &[String],
+) -> Result<Vec<Result<String, Fail>>, Fail> {
     let listed = parse_body(&request(socket, token, "GET", "/v1/torrents", &[])?)?;
     let items = listed
         .as_array()
         .ok_or_else(|| Fail::Failed("daemon did not return a torrent list".to_owned()))?;
-    let mut out = Vec::with_capacity(refs.len());
-    for reference in refs {
-        if !is_index(reference) {
-            out.push(reference.clone());
-            continue;
-        }
-        let position: usize = reference
-            .parse()
-            .map_err(|_| Fail::Usage(format!("{reference} is not a listing position")))?;
-        let hash = position
-            .checked_sub(1)
-            .and_then(|i| items.get(i))
-            .and_then(|item| item.get("info_hash"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Fail::Failed(format!(
-                    "no torrent at position {reference} (the listing has {})",
-                    items.len()
-                ))
-            })?;
-        out.push(hash.to_owned());
+    Ok(resolve_listed(items, refs))
+}
+
+fn resolve_listed(items: &[Value], refs: &[String]) -> Vec<Result<String, Fail>> {
+    refs.iter()
+        .map(|reference| resolve_index(items, reference))
+        .collect()
+}
+
+fn resolve_index(items: &[Value], reference: &str) -> Result<String, Fail> {
+    if !is_index(reference) {
+        return Ok(reference.to_owned());
     }
-    Ok(out)
+    reference
+        .parse::<usize>()
+        .ok()
+        .and_then(|position| position.checked_sub(1))
+        .and_then(|i| items.get(i))
+        .and_then(|item| item.get("info_hash"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Fail::Failed(format!(
+                "no torrent at position {reference} (the listing has {})",
+                items.len()
+            ))
+        })
 }
 
 fn one_target(socket: &Path, token: &str, reference: &str) -> Result<String, Fail> {
@@ -254,32 +265,38 @@ fn one_target(socket: &Path, token: &str, reference: &str) -> Result<String, Fai
     let refs = [reference.to_owned()];
     resolve_indices(socket, token, &refs)?
         .pop()
-        .ok_or_else(|| Fail::Failed(format!("could not resolve {reference}")))
+        .ok_or_else(|| Fail::Failed(format!("could not resolve {reference}")))?
 }
 
-fn for_each<F>(targets: &[String], mut op: F) -> Result<(), Fail>
+fn for_each<F>(targets: Vec<Result<String, Fail>>, mut op: F) -> Result<(), Fail>
 where
     F: FnMut(&str) -> Result<(), Fail>,
 {
-    if let [only] = targets {
-        return op(only);
-    }
+    let total = targets.len();
     let mut failed = 0usize;
     for target in targets {
-        match op(target) {
+        let (hash, outcome) = match target {
+            Ok(hash) => {
+                let outcome = op(&hash);
+                (Some(hash), outcome)
+            }
+            Err(e) => (None, Err(e)),
+        };
+        match outcome {
             Ok(()) => {}
+            Err(e) if total == 1 => return Err(e),
             Err(e @ Fail::Unreachable(_)) => return Err(e),
             Err(Fail::Usage(m) | Fail::Failed(m)) => {
-                eprintln!("clove: {}: {m}", display(target));
+                match hash {
+                    Some(hash) => eprintln!("clove: {}: {m}", display(&hash)),
+                    None => eprintln!("clove: {m}"),
+                }
                 failed += 1;
             }
         }
     }
     if failed > 0 {
-        return Err(Fail::Failed(format!(
-            "{failed} of {} failed",
-            targets.len()
-        )));
+        return Err(Fail::Failed(format!("{failed} of {total} failed")));
     }
     Ok(())
 }
@@ -374,7 +391,7 @@ fn cmd_remove(where_: &Where, operands: &[String]) -> Result<(), Fail> {
     let (refs, all) = parse_refs(&rest)?;
     let (socket, token) = resolve(where_)?;
     let targets = expand(&socket, &token, &refs, all, true)?;
-    for_each(&targets, |target| {
+    for_each(targets, |target| {
         let path = if delete_data {
             format!("/v1/torrents/{target}?data=1")
         } else {
@@ -409,7 +426,7 @@ fn cmd_action(where_: &Where, operands: &[String], action: &str, done: &str) -> 
     let (refs, all) = parse_refs(operands)?;
     let (socket, token) = resolve(where_)?;
     let targets = expand(&socket, &token, &refs, all, false)?;
-    for_each(&targets, |target| {
+    for_each(targets, |target| {
         request(
             &socket,
             &token,
@@ -426,7 +443,7 @@ fn cmd_verify(where_: &Where, operands: &[String]) -> Result<(), Fail> {
     let (refs, all) = parse_refs(operands)?;
     let (socket, token) = resolve(where_)?;
     let targets = expand(&socket, &token, &refs, all, false)?;
-    for_each(&targets, |target| {
+    for_each(targets, |target| {
         let reply = request(
             &socket,
             &token,
@@ -1444,18 +1461,22 @@ mod tests {
         assert_eq!(human_rate(Some(1024 * 1024)), "1.0 MiB/s");
     }
 
+    fn found(hashes: &[&str]) -> Vec<Result<String, Fail>> {
+        hashes.iter().map(|s| Ok((*s).to_owned())).collect()
+    }
+
     #[test]
     fn a_bulk_command_reports_the_worst_outcome() {
-        let solo = vec!["a".to_owned()];
-        let err = for_each(&solo, |_| Err(Fail::Failed("no such torrent".to_owned())));
+        let err = for_each(found(&["a"]), |_| {
+            Err(Fail::Failed("no such torrent".to_owned()))
+        });
         assert!(matches!(err, Err(Fail::Failed(m)) if m == "no such torrent"));
-        assert!(for_each(&solo, |_| Ok(())).is_ok());
+        assert!(for_each(found(&["a"]), |_| Ok(())).is_ok());
 
-        let many: Vec<String> = ["a", "b", "c"].iter().map(|s| (*s).to_owned()).collect();
-        assert!(for_each(&many, |_| Ok(())).is_ok());
+        assert!(for_each(found(&["a", "b", "c"]), |_| Ok(())).is_ok());
 
         let mut seen = Vec::new();
-        let out = for_each(&many, |t| {
+        let out = for_each(found(&["a", "b", "c"]), |t| {
             seen.push(t.to_owned());
             if t == "b" {
                 Err(Fail::Failed("already paused".to_owned()))
@@ -1467,12 +1488,52 @@ mod tests {
         assert!(matches!(out, Err(Fail::Failed(m)) if m == "1 of 3 failed"));
 
         let mut tried = 0;
-        let out = for_each(&many, |_| {
+        let out = for_each(found(&["a", "b", "c"]), |_| {
             tried += 1;
             Err(Fail::Unreachable("no socket".to_owned()))
         });
         assert_eq!(tried, 1, "gave up after the first");
         assert!(matches!(out, Err(Fail::Unreachable(_))));
+    }
+
+    #[test]
+    fn a_missing_listing_position_does_not_stop_the_torrents_that_were_found() {
+        let items = vec![
+            obj(&[("info_hash", Value::from("a".repeat(40)))]),
+            obj(&[("info_hash", Value::from("b".repeat(40)))]),
+        ];
+        let refs: Vec<String> = ["1", "99", "0", "abcd", "2"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let targets = resolve_listed(&items, &refs);
+        assert_eq!(targets.len(), refs.len(), "one outcome per reference");
+        assert!(matches!(&targets[0], Ok(h) if *h == "a".repeat(40)));
+        assert!(
+            matches!(&targets[1], Err(Fail::Failed(m)) if m == "no torrent at position 99 (the listing has 2)"),
+            "{:?}",
+            targets[1]
+        );
+        assert!(matches!(&targets[2], Err(Fail::Failed(m)) if m.contains("position 0")));
+        assert!(matches!(&targets[3], Ok(h) if h == "abcd"));
+        assert!(matches!(&targets[4], Ok(h) if *h == "b".repeat(40)));
+
+        let mut acted = Vec::new();
+        let out = for_each(targets, |t| {
+            acted.push(t.to_owned());
+            Ok(())
+        });
+        assert_eq!(acted, ["a".repeat(40), "abcd".to_owned(), "b".repeat(40)]);
+        assert!(matches!(out, Err(Fail::Failed(m)) if m == "2 of 5 failed"));
+
+        let lone = resolve_listed(&items, &["99".to_owned()]);
+        let mut called = false;
+        let out = for_each(lone, |_| {
+            called = true;
+            Ok(())
+        });
+        assert!(!called);
+        assert!(matches!(out, Err(Fail::Failed(m)) if m.starts_with("no torrent at position 99")));
     }
 
     #[test]
@@ -1493,7 +1554,10 @@ mod tests {
                 false,
                 false
             )
-            .expect("refs"),
+            .expect("refs")
+            .into_iter()
+            .map(|t| t.expect("a plain reference"))
+            .collect::<Vec<_>>(),
             vec!["3f2a".to_owned(), "9b1c".to_owned()]
         );
     }

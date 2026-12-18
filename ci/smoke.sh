@@ -245,6 +245,15 @@ code=$?
 set -e
 expect_status "$code" 1 "a position past the end of the listing"
 expect_contains "$out" "no torrent at position 99" "the refusal names the position"
+set +e
+out=$(run pause 1 99 2>&1)
+code=$?
+set -e
+expect_status "$code" 1 "a bulk command with one missing position"
+expect_contains "$out" "paused $info_hash" "the position that was found is still acted on"
+expect_contains "$out" "1 of 2 failed" "the missing position counts as a failure"
+expect_contains "$(run show 1 --json)" '"state":"paused"' "paused despite the missing position"
+run resume 1 >/dev/null || fail "resume after the partial pause failed"
 
 echo "smoke: several torrents in one command, and --all"
 second=$(run add "$work/second.torrent") || fail "adding the second torrent failed"
