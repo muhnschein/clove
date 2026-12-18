@@ -3,7 +3,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clove_core::config::{Config, Defaults};
+use clove_core::config::{Config, Defaults, parse_seed_ratio};
 use clove_core::http::{self, Request};
 use clove_core::json::{self, Value};
 use i2pnet::api;
@@ -518,6 +518,12 @@ fn cmd_seed_ratio(where_: &Where, operands: &[String]) -> Result<(), Fail> {
             "seed-ratio needs <torrent> and a ratio like 2 or 1.75".to_owned(),
         ));
     };
+    let milli = parse_seed_ratio(ratio.trim()).ok_or_else(|| {
+        Fail::Usage(format!(
+            "{:?} is not a ratio; give one like 2 or 1.75, or 0 to follow the daemon's seed_ratio",
+            display(ratio)
+        ))
+    })?;
     let (socket, token) = resolve(where_)?;
     let info_hash = one_target(&socket, &token, info_hash)?;
     request(
@@ -527,15 +533,24 @@ fn cmd_seed_ratio(where_: &Where, operands: &[String]) -> Result<(), Fail> {
         &format!("/v1/torrents/{info_hash}/seed-ratio"),
         ratio.as_bytes(),
     )?;
-    if ratio == "0" {
-        println!(
-            "{} now follows the daemon's seed_ratio",
-            display(&info_hash)
-        );
-    } else {
-        println!("{} will stop seeding at {ratio}", display(&info_hash));
-    }
+    println!("{}", seed_ratio_set(&info_hash, milli));
     Ok(())
+}
+
+fn seed_ratio_set(info_hash: &str, milli: u64) -> String {
+    if milli == 0 {
+        format!("{} now follows the daemon's seed_ratio", display(info_hash))
+    } else {
+        format!(
+            "{} will stop seeding at {}",
+            display(info_hash),
+            thousandths(milli)
+        )
+    }
+}
+
+fn thousandths(milli: u64) -> String {
+    format!("{}.{:03}", milli / 1000, milli % 1000)
 }
 
 fn cmd_completions(operands: &[String]) -> Result<(), Fail> {
@@ -598,9 +613,9 @@ fn render_detail(value: &Value) -> String {
                 || cell(field),
                 |milli| {
                     if milli == 0 && key == "seed_ratio" {
-                        "unlimited (follows the daemon)".to_owned()
+                        "follows the daemon's seed_ratio".to_owned()
                     } else {
-                        format!("{}.{:03}", milli / 1000, milli % 1000)
+                        thousandths(milli)
                     }
                 },
             ),
@@ -1452,6 +1467,63 @@ mod tests {
         assert!(out.contains("50%"), "{out}");
         assert!(out.contains("sequential"), "{out}");
         assert!(out.contains("true"), "{out}");
+    }
+
+    #[test]
+    fn a_torrent_following_the_daemon_never_claims_to_be_unlimited() {
+        let detail = |milli: u64| {
+            render_detail(&obj(&[
+                ("ratio", Value::UInt(500)),
+                ("seed_ratio", Value::UInt(milli)),
+            ]))
+        };
+        let follows = detail(0);
+        assert!(
+            follows.contains("seed_ratio           follows the daemon's seed_ratio\n"),
+            "{follows}"
+        );
+        assert!(!follows.contains("unlimited"), "{follows}");
+        assert!(
+            follows.contains("ratio                0.500\n"),
+            "{follows}"
+        );
+        assert!(detail(1750).contains("seed_ratio           1.750\n"));
+    }
+
+    #[test]
+    fn every_spelling_of_zero_confirms_the_same_way_the_daemon_reads_it() {
+        let hash = "a".repeat(40);
+        for zero in ["0", "0.0", "0.000", "00", ".0", "0."] {
+            let milli = parse_seed_ratio(zero).expect("a zero ratio");
+            assert_eq!(
+                seed_ratio_set(&hash, milli),
+                format!("{hash} now follows the daemon's seed_ratio"),
+                "{zero:?}"
+            );
+        }
+        for (ratio, shown) in [("2", "2.000"), ("1.75", "1.750"), ("0.001", "0.001")] {
+            let milli = parse_seed_ratio(ratio).expect("a ratio");
+            assert_eq!(
+                seed_ratio_set(&hash, milli),
+                format!("{hash} will stop seeding at {shown}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_ratio_the_daemon_would_refuse_is_a_usage_error_before_any_request() {
+        let nowhere = Where {
+            socket: Some(PathBuf::from("/nonexistent/clove.sock")),
+            config: Some(PathBuf::from("/nonexistent/clove.conf")),
+        };
+        for bad in ["", "two", "1.2345", "-1", "1e3", "1,5"] {
+            let err = cmd_seed_ratio(&nowhere, &["1".to_owned(), bad.to_owned()])
+                .expect_err("a bad ratio");
+            assert!(
+                matches!(&err, Fail::Usage(m) if m.contains("is not a ratio")),
+                "{bad:?}: {err:?}"
+            );
+        }
     }
 
     #[test]
