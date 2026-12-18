@@ -362,6 +362,9 @@ fn unsupported_sam_transport(value: &str) -> Option<&'static str> {
     if value.starts_with('/') {
         return Some("a unix-socket SAM address is not supported; use host:port");
     }
+    if value.starts_with('[') {
+        return Some("an IPv6 SAM address is not supported");
+    }
     if !is_loopback_sam(value) {
         return Some("a remote SAM bridge is not supported");
     }
@@ -373,7 +376,7 @@ fn is_loopback_sam(value: &str) -> bool {
         return true;
     }
     match value.rsplit_once(':') {
-        Some((host, _)) => matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
+        Some((host, _)) => matches!(host, "127.0.0.1" | "localhost"),
         None => false,
     }
 }
@@ -636,7 +639,21 @@ preallocate yes
             }
         );
 
-        for addr in ["127.0.0.1:7656", "localhost:7656", "[::1]:7656"] {
+        for addr in ["[::1]:7656", "[::ffff:127.0.0.1]:7656", "[::]:7656"] {
+            let text = format!("sam_address {addr}\n");
+            assert_eq!(
+                Config::parse(&text, &d).unwrap_err(),
+                Error::Line {
+                    line: 1,
+                    problem: Problem::UnsupportedSamTransport(
+                        "an IPv6 SAM address is not supported"
+                    )
+                },
+                "{addr}"
+            );
+        }
+
+        for addr in ["127.0.0.1:7656", "localhost:7656"] {
             let text = format!("sam_address {addr}\n");
             assert!(Config::parse(&text, &d).is_ok(), "rejected {addr}");
         }

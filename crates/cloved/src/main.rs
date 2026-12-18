@@ -1664,7 +1664,6 @@ mod tests {
     fn sam_port_extraction() {
         assert_eq!(sam_tcp_port("127.0.0.1:7656"), Some(7656));
         assert_eq!(sam_tcp_port("localhost:7656"), Some(7656));
-        assert_eq!(sam_tcp_port("[::1]:7656"), Some(7656));
         assert_eq!(sam_tcp_port("/run/i2pd/sam.sock"), None);
         assert_eq!(sam_tcp_port("127.0.0.1"), None);
         assert_eq!(sam_tcp_port("127.0.0.1:notaport"), None);
