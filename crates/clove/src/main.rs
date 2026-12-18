@@ -1901,7 +1901,10 @@ mod tests {
             &["completions", "bash", "--json"],
         ] {
             let out = invoke(args);
-            assert!(matches!(out, Err(Fail::Usage(_))), "{args:?}: {out:?}");
+            assert!(
+                matches!(&out, Err(Fail::Usage(m)) if !m.starts_with("reading /nonexistent")),
+                "{args:?}: {out:?}"
+            );
         }
         for args in [
             &["status"][..],
