@@ -139,10 +139,7 @@ else
         chmod u+w "$state"
         refused=$(cat "$work/refused.err")
         [ "$code" -eq 1 ] || fail "$command exited $code, not 1, while the state directory was unwritable: $refused"
-        case "$refused" in
-        *"500"*"Permission denied"*) ;;
-        *) fail "$command did not fail on the state write: $refused" ;;
-        esac
+        grep -q '500.*Permission denied' "$work/refused.err" || fail "$command did not fail on the state write: $refused"
         kill -0 "$daemon_pid" 2>/dev/null || fail "daemon died when the state directory became unwritable"
         run status >/dev/null || fail "daemon stopped answering after a failed state write"
         cmp -s "$work/resume.before" "$state/$info_hash.resume" || fail "resume file changed while writes were failing"
