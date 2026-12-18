@@ -228,6 +228,14 @@ impl Hosted {
         self.rate_mark = Some((now, self.uploaded, self.downloaded));
     }
 
+    fn confirm_durable(&mut self, durable: &Bitfield) {
+        let mut verified = Bitfield::empty(self.have.len());
+        for piece in durable.iter_present().filter(|&piece| self.have.has(piece)) {
+            verified.set(piece);
+        }
+        self.verified = verified;
+    }
+
     fn resume(&self, info_hash: [u8; 20]) -> Resume {
         Resume {
             info_hash,
@@ -627,12 +635,16 @@ where
         self.refresh();
         self.enforce_seed_limits();
         self.reconcile();
+        self.write_checkpoints();
+    }
+
+    fn write_checkpoints(&mut self) {
         for (info_hash, hosted) in &mut self.torrents {
             let Some(live) = &hosted.live else {
                 continue;
             };
             match live.torrent.sync_storage() {
-                Ok(durable) => hosted.verified = durable,
+                Ok(durable) => hosted.confirm_durable(&durable),
                 Err(e) => eprintln!("cloved: syncing {}: {e}", hex(info_hash)),
             }
             if let Err(e) =
@@ -1661,6 +1673,94 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         registry.persist_progress();
+        drop(registry);
+
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(reopened.count(), 1);
+        assert!((first_progress(&mut reopened) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_checkpoint_taken_while_pieces_complete_still_loads() {
+        let net = MockNet::new();
+        let (content, bytes) = fixture("checkpoint-race-demo");
+        let (seed_dest, _seed_dir) = spawn_seeder(&net, &content, &bytes);
+
+        let data = TempDir::new("checkpoint-race");
+        let held = [0u32, 1];
+        {
+            let meta = MetaInfo::parse(&bytes).unwrap();
+            let storage = Storage::create(&meta, &data.0.join("downloads"), false).unwrap();
+            for &p in &held {
+                let start = p as usize * BLOCK_LEN as usize;
+                let end = start + storage.piece_len(p) as usize;
+                storage.write_block(p, 0, &content[start..end]).unwrap();
+            }
+            storage.sync_all().unwrap();
+        }
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let leech_ep = net.endpoint();
+        registry.attach_network(
+            leech_ep.dialer(),
+            InboundDemux::new(8),
+            *b"-CV0001-racerracerra",
+            quick_swarm(),
+            "racer-b64".to_owned(),
+        );
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        let resume_path = data.0.join(format!("state/{}.resume", hex(&info_hash)));
+
+        registry.refresh();
+        let snapshot: Vec<u32> = registry.torrents[&info_hash].have.iter_present().collect();
+        assert_eq!(
+            snapshot, held,
+            "the progress snapshot must hold only the pre-seeded pieces"
+        );
+        assert!(!registry.torrents[&info_hash].have.is_full());
+
+        registry.add_peer(&info_hash, seed_dest).unwrap();
+        let torrent = Arc::clone(
+            &registry.torrents[&info_hash]
+                .live
+                .as_ref()
+                .expect("the torrent is running")
+                .torrent,
+        );
+        assert!(
+            torrent.wait_complete(Duration::from_secs(20)),
+            "download did not complete"
+        );
+        assert!(torrent.have().is_full());
+        drop(torrent);
+
+        fs::remove_file(&resume_path).unwrap();
+        registry.write_checkpoints();
+        let raced = Resume::decode(&fs::read(&resume_path).expect("the checkpoint was written"))
+            .expect("a checkpoint taken while pieces complete must decode");
+        assert_eq!(raced.info_hash, info_hash);
+        let raced_have = Bitfield::from_bytes(&raced.have, raced.num_pieces).unwrap();
+        let raced_verified = Bitfield::from_bytes(&raced.verified, raced.num_pieces).unwrap();
+        assert_eq!(raced_have.iter_present().collect::<Vec<_>>(), held);
+        assert_eq!(
+            raced_verified.iter_present().collect::<Vec<_>>(),
+            held,
+            "the checkpoint must confirm exactly the synced pieces its progress holds"
+        );
+        let reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(
+            reopened.count(),
+            1,
+            "a checkpoint taken while pieces complete dropped the torrent"
+        );
+        drop(reopened);
+
+        registry.persist_progress();
+        let settled = Resume::decode(&fs::read(&resume_path).unwrap())
+            .expect("the next checkpoint must decode");
+        assert_eq!(
+            settled.verified, settled.have,
+            "the next checkpoint must confirm every piece it holds"
+        );
         drop(registry);
 
         let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
