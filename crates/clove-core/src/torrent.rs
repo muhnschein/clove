@@ -79,6 +79,15 @@ fn debug_check_state(state: &State) {
     }
 
     for (i, peer) in state.peers.iter().enumerate() {
+        let useful = peer
+            .has
+            .iter_present()
+            .any(|p| state.picker.wants(p) && !state.picker.has(p));
+        assert_eq!(
+            peer.we_interested, useful,
+            "peer id {}: interest disagrees with what it has that we want",
+            peer.id
+        );
         assert!(
             peer.id < state.next_id,
             "peer id {} was never issued",
@@ -114,8 +123,7 @@ struct Shared {
     raw_info: Arc<[u8]>,
     private: bool,
     state: Mutex<State>,
-    done: Mutex<bool>,
-    done_cv: Condvar,
+    progress: Condvar,
 }
 
 struct State {
@@ -368,12 +376,8 @@ impl Torrent {
                 offences: HashMap::new(),
                 max_peers: usize::MAX,
             }),
-            done: Mutex::new(false),
-            done_cv: Condvar::new(),
+            progress: Condvar::new(),
         });
-        if lock(&shared.state).picker.is_complete() {
-            *lock(&shared.done) = true;
-        }
         Arc::new(Torrent {
             shared,
             threads: Mutex::new(Vec::new()),
@@ -386,13 +390,13 @@ impl Torrent {
     }
 
     pub fn wait_complete(&self, timeout: Duration) -> bool {
-        let done = lock(&self.shared.done);
-        let (done, _) = self
+        let st = lock(&self.shared.state);
+        let (st, _) = self
             .shared
-            .done_cv
-            .wait_timeout_while(done, timeout, |d| !*d)
+            .progress
+            .wait_timeout_while(st, timeout, |st| !st.picker.is_complete())
             .unwrap_or_else(PoisonError::into_inner);
-        *done
+        st.picker.is_complete()
     }
 
     pub fn add_peers(&self, peers: &[DestHash]) {
@@ -419,10 +423,18 @@ impl Torrent {
     }
 
     pub fn set_piece_priorities(&self, per_piece: &[u8]) {
-        lock(&self.shared.state)
-            .picker
-            .set_piece_priorities(per_piece);
-        self.shared.check_done();
+        let mut out: Vec<Outgoing> = Vec::new();
+        {
+            let mut st = lock(&self.shared.state);
+            st.picker.set_piece_priorities(per_piece);
+            for idx in 0..st.peers.len() {
+                update_interest(&mut st, idx, &mut out);
+            }
+            record_sent(&mut st, &out, Instant::now());
+            self.shared.wake_if_complete(&st);
+            debug_check_state(&st);
+        }
+        self.shared.send_all(out);
     }
 
     #[must_use]
@@ -1030,13 +1042,13 @@ impl Shared {
             }
             record_sent(&mut st, &out, now);
             evict = std::mem::take(&mut st.to_drop);
+            self.wake_if_complete(&st);
             debug_check_state(&st);
         }
         for (id, for_cause) in evict {
             self.drop_peer(id, for_cause);
         }
         self.send_all(out);
-        self.check_done();
     }
 
     fn maintain(&self) {
@@ -1317,6 +1329,7 @@ impl Shared {
                     for peer in &st.peers {
                         out.push((peer.id, peer.out.clone(), Message::Have(index)));
                     }
+                    refresh_interest_in(st, index, out);
                 }
                 Ok(false) => {
                     st.picker.reset_piece(index);
@@ -1361,16 +1374,9 @@ impl Shared {
         }
     }
 
-    fn check_done(&self) {
-        if *lock(&self.done) {
-            return;
-        }
-        if lock(&self.state).picker.is_complete() {
-            let mut done = lock(&self.done);
-            if !*done {
-                *done = true;
-                self.done_cv.notify_all();
-            }
+    fn wake_if_complete(&self, st: &State) {
+        if st.picker.is_complete() {
+            self.progress.notify_all();
         }
     }
 }
@@ -1417,7 +1423,10 @@ fn record_sent(st: &mut State, out: &[Outgoing], now: Instant) {
 
 fn update_interest(st: &mut State, idx: usize, out: &mut Vec<Outgoing>) {
     let peer = &st.peers[idx];
-    let want = peer.has.iter_present().any(|p| !st.picker.has(p));
+    let want = peer
+        .has
+        .iter_present()
+        .any(|p| st.picker.wants(p) && !st.picker.has(p));
     if want && !peer.we_interested {
         st.peers[idx].we_interested = true;
         out.push((
@@ -1435,6 +1444,14 @@ fn update_interest(st: &mut State, idx: usize, out: &mut Vec<Outgoing>) {
             st.peers[idx].out.clone(),
             Message::NotInterested,
         ));
+    }
+}
+
+fn refresh_interest_in(st: &mut State, index: u32, out: &mut Vec<Outgoing>) {
+    for idx in 0..st.peers.len() {
+        if st.peers[idx].has.has(index) {
+            update_interest(st, idx, out);
+        }
     }
 }
 
@@ -1875,6 +1892,122 @@ mod tests {
         torrent.set_piece_priorities(&meta.piece_priorities(&[0, 0, 0]));
         assert_eq!(torrent.bytes_left(), 0);
         assert!(torrent.is_complete());
+    }
+
+    fn one_byte_torrent(tag: &str) -> (Arc<Torrent>, TempDir) {
+        let meta = real_meta(b"x");
+        let dir = TempDir::new(tag);
+        let torrent = Torrent::new(
+            &meta,
+            Arc::new(Storage::create(&meta, &dir.0, false).unwrap()),
+            &Bitfield::empty(1),
+            Mode::Sequential,
+            *b"-CV0001-onebyteonebt",
+        );
+        (torrent, dir)
+    }
+
+    fn interest_sent(rx: &Receiver<Message>) -> Vec<bool> {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                Message::Interested => Some(true),
+                Message::NotInterested => Some(false),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wait_complete_follows_a_widened_selection() {
+        let (torrent, _dir) = one_byte_torrent("wait-widen");
+        torrent.set_piece_priorities(&[0]);
+        assert!(torrent.wait_complete(Duration::ZERO));
+
+        torrent.set_piece_priorities(&[1]);
+        assert_eq!(torrent.bytes_left(), 1);
+        assert!(!torrent.is_complete());
+        assert!(
+            !torrent.wait_complete(Duration::ZERO),
+            "a wait reported success while a wanted piece is missing"
+        );
+    }
+
+    #[test]
+    fn a_waiter_wakes_when_skipping_completes_the_selection() {
+        let (torrent, _dir) = one_byte_torrent("wait-skip");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = Arc::clone(&torrent);
+        let handle = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            done_tx
+                .send(waiter.wait_complete(Duration::from_secs(60)))
+                .unwrap();
+        });
+        ready_rx.recv().unwrap();
+        torrent.set_piece_priorities(&[0]);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the waiter was not woken by the priority change"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn no_interest_in_a_peer_that_only_has_skipped_pieces() {
+        let (torrent, _dir) = one_byte_torrent("interest-skipped");
+        let (id, rx) = seat_peer(&torrent, DestHash([1; 32]));
+        torrent.set_piece_priorities(&[0]);
+        torrent.shared.on_message(id, &Message::Have(0));
+        assert!(!lock(&torrent.shared.state).peers[0].we_interested);
+        assert_eq!(interest_sent(&rx), Vec::<bool>::new());
+    }
+
+    #[test]
+    fn skipping_the_last_useful_piece_withdraws_interest_and_wanting_it_restores_it() {
+        let (torrent, _dir) = one_byte_torrent("interest-toggle");
+        let (id, rx) = seat_peer(&torrent, DestHash([1; 32]));
+        torrent.shared.on_message(id, &Message::Have(0));
+        assert_eq!(interest_sent(&rx), [true]);
+
+        torrent.set_piece_priorities(&[0]);
+        assert!(!lock(&torrent.shared.state).peers[0].we_interested);
+        assert_eq!(interest_sent(&rx), [false]);
+
+        torrent.set_piece_priorities(&[1]);
+        assert!(lock(&torrent.shared.state).peers[0].we_interested);
+        assert_eq!(interest_sent(&rx), [true]);
+    }
+
+    #[test]
+    fn completing_the_last_useful_piece_withdraws_interest() {
+        let (torrent, _dir) = one_byte_torrent("interest-done");
+        let (id, rx) = seat_peer(&torrent, DestHash([1; 32]));
+        torrent.shared.on_message(id, &Message::Have(0));
+        torrent.shared.on_message(id, &Message::Unchoke);
+        assert!(
+            rx.try_iter().any(|m| matches!(
+                m,
+                Message::Request(BlockRequest {
+                    index: 0,
+                    begin: 0,
+                    ..
+                })
+            )),
+            "the only piece was never requested"
+        );
+        torrent.shared.on_message(
+            id,
+            &Message::Piece {
+                index: 0,
+                begin: 0,
+                block: b"x".to_vec(),
+            },
+        );
+        assert!(torrent.have().has(0), "the piece did not verify");
+        assert!(!lock(&torrent.shared.state).peers[0].we_interested);
+        assert_eq!(interest_sent(&rx), [false]);
     }
 
     #[test]
