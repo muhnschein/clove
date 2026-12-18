@@ -100,7 +100,8 @@ Daemon and router state:
 .Pq the release name, year and zero-padded month, e.g. 2026.08 ,
 .Sy uptime_secs ,
 .Sy sam_address ,
-.Sy torrents ,
+.Sy torrents
+.Pq every entry of the listing, magnets still fetching metadata included ,
 .Sy up_rate
 and
 .Sy down_rate
@@ -163,14 +164,16 @@ is one of
 or
 .Sy fetching-metadata
 .Pq a magnet whose info dictionary has not arrived yet .
+A magnet that cannot make progress on its own says why in
+.Sy last_error .
 .It Sy POST Pa /v1/torrents Ns Op ?paused=1&sequential=1
 Add a torrent.
 .Sy paused=1
 adds it stopped;
 .Sy sequential=1
 picks pieces in file order from the outset.
-Both are ignored for a magnet, whose settings are applied when its metadata
-arrives and it becomes an ordinary torrent.
+A magnet keeps both, across restarts too, until its metadata arrives and it
+becomes an ordinary torrent.
 The body is either the raw bytes of a
 .Pa .torrent
 file or a
@@ -182,6 +185,15 @@ with the
 .Sy info_hash ;
 a magnet also reports
 .Sy state: fetching-metadata .
+A magnet must name at least one I2P tracker
+.Pq Sy tr=http:// Ns Ar host Ns Sy .i2p/ Ns Ar ... ,
+the only place it can learn of peers;
+.Sy 400
+otherwise.
+If the data already on disk cannot be checked, for instance because a
+directory stands where a file belongs, the add answers
+.Sy 500
+with the reason and nothing is added.
 .It Sy GET Pa /v1/torrents/ Ns Ar info-hash
 One torrent in detail: the summary fields plus
 .Sy private ,
@@ -309,7 +321,7 @@ Add a magnet:
 .Bd -literal -offset indent
 $ curl -s --unix-socket $XDG_RUNTIME_DIR/clove.sock \e
     -H "X-Clove-Token: $tok" \e
-    --data-binary 'magnet:?xt=urn:btih:58e2fc46a8dc57c78191f079648750b0644d03a2' \e
+    --data-binary 'magnet:?xt=urn:btih:58e2fc46a8dc57c78191f079648750b0644d03a2&tr=http://tracker.postman.i2p/announce' \e
     http://clove/v1/torrents
 {"info_hash":"58e2fc46a8dc57c78191f079648750b0644d03a2",
  "state":"fetching-metadata"}
