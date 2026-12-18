@@ -232,6 +232,9 @@ Remove torrents.
 With
 .Fl -data
 their downloaded files are deleted as well.
+If a file cannot be deleted, the command fails and names it; the torrent
+stays, paused and with its progress cleared, so the same command can be run
+again once the cause is fixed.
 .Pp
 .Fl -all
 here reaches magnets still fetching their metadata as well, which the other
