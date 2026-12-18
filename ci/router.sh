@@ -187,4 +187,39 @@ print("router: the filter permits every call the daemon made")
 PY
 fi
 
+kill "$sam_pid" 2>/dev/null
+wait "$sam_pid" 2>/dev/null
+sam_pid=""
+XDG_DATA_HOME="$work/offline"
+mkdir -p "$XDG_DATA_HOME"
+"$cloved" >>"$work/daemon.log" 2>&1 &
+daemon_pid=$!
+waited=0
+until run status 2>/dev/null | grep -q "waiting-for-router"; do
+    waited=$((waited + 1))
+    [ "$waited" -gt 200 ] && fail "the daemon never reported waiting-for-router without a bridge"
+    sleep 0.1
+done
+run add "magnet:?xt=urn:btih:$info_hash&tr=http://tracker.trace.i2p/a" >/dev/null || fail "could not add a magnet"
+python3 "$root/ci/fake-sam.py" "$sam_port" "$info_hash" "$work/magnet.req" 2>>"$work/sam.log" &
+sam_pid=$!
+gets() { grep -c '^GET ' "$work/magnet.req" 2>/dev/null || echo 0; }
+waited=0
+until [ "$(gets)" -ge 1 ]; do
+    waited=$((waited + 1))
+    [ "$waited" -gt 1500 ] && fail "the magnet never announced once the bridge came up"
+    sleep 0.1
+done
+grep -m 1 '^GET ' "$work/magnet.req" | grep -q '&event=started' ||
+    fail "a magnet added while waiting for the router skipped event=started"
+echo "router: magnet added offline announced started"
+waited=0
+until grep -q "magnet $info_hash round 2:" "$work/daemon.log"; do
+    waited=$((waited + 1))
+    [ "$waited" -gt 1500 ] && fail "the magnet fetch never ran a second round"
+    sleep 0.1
+done
+[ "$(gets)" -eq 1 ] || fail "the magnet announced again before the tracker's interval"
+echo "router: magnet honoured the tracker interval"
+
 echo "router: ok"

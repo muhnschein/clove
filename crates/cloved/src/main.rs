@@ -464,7 +464,7 @@ fn spawn_metadata_fetch(daemon: &Arc<Daemon>, info_hash: [u8; 20]) {
     let shared = Arc::clone(daemon);
     let spawned = spawn_named("metadata-fetch", move || {
         let daemon = shared;
-        let mut first_round = true;
+        let mut trackers = MagnetTrackers::default();
         let mut rounds = 0u32;
         loop {
             let Some(context) = lock(&daemon.registry).fetch_context(&info_hash, generation) else {
@@ -472,7 +472,7 @@ fn spawn_metadata_fetch(daemon: &Arc<Daemon>, info_hash: [u8; 20]) {
             };
             if let Some(ctx) = context {
                 rounds += 1;
-                let (bytes, round) = try_fetch_round(&ctx, info_hash, first_round);
+                let (bytes, round) = try_fetch_round(&ctx, info_hash, &mut trackers, &unix_now);
                 eprintln!(
                     "cloved: magnet {} round {rounds}: {}",
                     registry::hex(&info_hash),
@@ -502,7 +502,6 @@ fn spawn_metadata_fetch(daemon: &Arc<Daemon>, info_hash: [u8; 20]) {
                     return;
                 }
             }
-            first_round = false;
             std::thread::sleep(FETCH_ROUND_WAIT);
         }
     });
@@ -551,10 +550,30 @@ impl FetchRound {
     }
 }
 
+#[derive(Default)]
+struct MagnetTrackers {
+    by_url: std::collections::HashMap<String, MagnetTracker>,
+}
+
+#[derive(Default)]
+struct MagnetTracker {
+    schedule: clove_core::tracker::AnnounceState,
+    peers: Vec<DestHash>,
+    outcome: Option<Result<(), String>>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn try_fetch_round<D>(
     ctx: &registry::FetchContext<D>,
     info_hash: [u8; 20],
-    first_round: bool,
+    trackers: &mut MagnetTrackers,
+    now: &dyn Fn() -> u64,
 ) -> (Option<Vec<u8>>, FetchRound)
 where
     D: i2pnet::I2pDialer + i2pnet::I2pNamingLookup + Clone + Send + Sync + 'static,
@@ -563,31 +582,51 @@ where
 
     let mut round = FetchRound::default();
     let mut peers: Vec<DestHash> = Vec::new();
+    let mut standing_error = None;
     for url in &ctx.trackers {
-        let params = tracker::AnnounceParams {
-            info_hash,
-            peer_id: ctx.peer_id,
-            uploaded: 0,
-            downloaded: 0,
-            left: 1,
-            event: if first_round {
-                tracker::Event::Started
-            } else {
-                tracker::Event::Periodic
-            },
-            numwant: swarm::AnnouncerConfig::default().numwant,
-            our_dest_b64: &ctx.dest_b64,
-        };
-        match swarm::contact_tracker(url, &params, &ctx.dialer, &ctx.naming, DIAL_TIMEOUT) {
-            Ok(response) => {
-                round.trackers_ok += 1;
-                peers.extend(response.peers);
-            }
-            Err(failed) => {
-                round.trackers_failed += 1;
-                round.fail(failed.stage.as_str(), url, &failed.error);
+        let state = trackers.by_url.entry(url.clone()).or_default();
+        if state.schedule.due(now()) {
+            let event = state.schedule.next_event(false);
+            let params = tracker::AnnounceParams {
+                info_hash,
+                peer_id: ctx.peer_id,
+                uploaded: 0,
+                downloaded: 0,
+                left: 1,
+                event,
+                numwant: swarm::AnnouncerConfig::default().numwant,
+                our_dest_b64: &ctx.dest_b64,
+            };
+            match swarm::contact_tracker(url, &params, &ctx.dialer, &ctx.naming, DIAL_TIMEOUT) {
+                Ok(response) => {
+                    state.schedule.on_success_with_min(
+                        now(),
+                        response.interval,
+                        response.min_interval,
+                        event,
+                    );
+                    state.peers = distinct(response.peers);
+                    state.outcome = Some(Ok(()));
+                }
+                Err(failed) => {
+                    state.schedule.on_failure(now());
+                    round.fail(failed.stage.as_str(), url, &failed.error);
+                    state.outcome = round.last_error.clone().map(Err);
+                }
             }
         }
+        match &state.outcome {
+            Some(Ok(())) => round.trackers_ok += 1,
+            Some(Err(error)) => {
+                round.trackers_failed += 1;
+                standing_error = standing_error.or_else(|| Some(error.clone()));
+            }
+            None => {}
+        }
+        peers.extend_from_slice(&state.peers);
+    }
+    if round.last_error.is_none() {
+        round.last_error = standing_error;
     }
 
     let peers = distinct(peers);
@@ -1573,6 +1612,184 @@ mod tests {
         ));
         let scanned = job.run();
         let _ = lock(&d.registry).finish_scan(&job, scanned);
+    }
+
+    struct FakeTracker {
+        requests: std::sync::mpsc::Receiver<String>,
+        failing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FakeTracker {
+        fn spawn(net: &i2pnet::mock::MockNet, body: Vec<u8>) -> FakeTracker {
+            let endpoint = net.endpoint();
+            net.register_name("tracker.i2p", endpoint.dest());
+            let (report, requests) = std::sync::mpsc::sync_channel(16);
+            let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fail = Arc::clone(&failing);
+            std::thread::spawn(move || {
+                while let Ok((mut stream, _from)) = endpoint.accept() {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).map(|n| n == 0).unwrap_or(true) {
+                            break;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let line = String::from_utf8_lossy(&head)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let _ = report.send(line);
+                    let response = if fail.load(Ordering::SeqCst) {
+                        Response::new(503, "text/plain", b"busy".to_vec())
+                    } else {
+                        Response::new(200, "text/plain", body.clone())
+                    };
+                    let _ = std::io::Write::write_all(&mut stream, &response.encode());
+                }
+            });
+            FakeTracker { requests, failing }
+        }
+
+        fn announces_since_last_look(&self) -> Vec<String> {
+            self.requests.try_iter().collect()
+        }
+    }
+
+    fn tracker_body(interval: &str, peer: DestHash) -> Vec<u8> {
+        let mut body = format!("d{interval}5:peers32:").into_bytes();
+        body.extend_from_slice(&peer.0);
+        body.push(b'e');
+        body
+    }
+
+    fn magnet_context(
+        net: &i2pnet::mock::MockNet,
+    ) -> registry::FetchContext<i2pnet::mock::MockDialer> {
+        let dialer = net.endpoint().dialer();
+        registry::FetchContext {
+            trackers: vec!["http://tracker.i2p/announce".to_owned()],
+            naming: i2pnet::naming::NamingCache::new(dialer.clone()),
+            dialer,
+            peer_id: *b"-CV0001-magnetmagnet",
+            dest_b64: "magnet-b64".to_owned(),
+        }
+    }
+
+    const INFO_HASH: [u8; 20] = [0x5a; 20];
+    const START: u64 = 1_000_000;
+
+    #[test]
+    fn a_magnet_tracker_is_not_asked_again_before_its_interval_but_its_peers_are() {
+        let net = i2pnet::mock::MockNet::new();
+        let tracker = FakeTracker::spawn(&net, tracker_body("8:intervali1800e", DestHash([7; 32])));
+        let ctx = magnet_context(&net);
+        let mut trackers = MagnetTrackers::default();
+        let clock = std::cell::Cell::new(START);
+        let now = || clock.get();
+
+        let (_, first) = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        let sent = tracker.announces_since_last_look();
+        assert_eq!(sent.len(), 1, "first round announces: {sent:?}");
+        assert!(sent[0].contains("&event=started"), "{}", sent[0]);
+        assert_eq!((first.trackers_ok, first.peers_tried), (1, 1));
+
+        clock.set(START + 31);
+        let (_, second) = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        assert_eq!(tracker.announces_since_last_look(), Vec::<String>::new());
+        assert_eq!(second.trackers_ok, 1, "the last answer still stands");
+        assert_eq!(second.peers_returned, 1, "the peer stays known");
+        assert_eq!(second.peers_tried, 1, "the known peer is dialed again");
+
+        clock.set(START + 1799);
+        let _ = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        assert_eq!(tracker.announces_since_last_look(), Vec::<String>::new());
+
+        clock.set(START + 1800);
+        let _ = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        let sent = tracker.announces_since_last_look();
+        assert_eq!(
+            sent.len(),
+            1,
+            "due again once the interval has passed: {sent:?}"
+        );
+        assert!(!sent[0].contains("event="), "{}", sent[0]);
+    }
+
+    #[test]
+    fn a_magnet_tracker_min_interval_outweighs_a_shorter_interval() {
+        let net = i2pnet::mock::MockNet::new();
+        let tracker = FakeTracker::spawn(
+            &net,
+            tracker_body("8:intervali60e12:min intervali900e", DestHash([7; 32])),
+        );
+        let ctx = magnet_context(&net);
+        let mut trackers = MagnetTrackers::default();
+        let clock = std::cell::Cell::new(START);
+        let now = || clock.get();
+
+        let _ = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        assert_eq!(tracker.announces_since_last_look().len(), 1);
+        clock.set(START + 899);
+        let _ = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        assert_eq!(tracker.announces_since_last_look(), Vec::<String>::new());
+        clock.set(START + 900);
+        let _ = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        assert_eq!(tracker.announces_since_last_look().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_magnet_announce_backs_off_and_keeps_started_pending() {
+        let net = i2pnet::mock::MockNet::new();
+        let tracker = FakeTracker::spawn(&net, tracker_body("8:intervali1800e", DestHash([7; 32])));
+        tracker.failing.store(true, Ordering::SeqCst);
+        let ctx = magnet_context(&net);
+        let mut trackers = MagnetTrackers::default();
+        let clock = std::cell::Cell::new(START);
+        let now = || clock.get();
+
+        let (_, failed) = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        let sent = tracker.announces_since_last_look();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("&event=started"), "{}", sent[0]);
+        assert_eq!((failed.trackers_ok, failed.trackers_failed), (0, 1));
+
+        clock.set(START + 29);
+        let (_, waiting) = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        assert_eq!(tracker.announces_since_last_look(), Vec::<String>::new());
+        assert_eq!(waiting.trackers_failed, 1, "the failure still stands");
+        assert!(
+            waiting
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("tracker.i2p")),
+            "a round in backoff still says why: {:?}",
+            waiting.last_error
+        );
+
+        tracker.failing.store(false, Ordering::SeqCst);
+        clock.set(START + 30);
+        let (_, answered) = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        let sent = tracker.announces_since_last_look();
+        assert_eq!(sent.len(), 1, "retried once the backoff ran out: {sent:?}");
+        assert!(
+            sent[0].contains("&event=started"),
+            "the tracker has not yet heard started: {}",
+            sent[0]
+        );
+        assert_eq!((answered.trackers_ok, answered.trackers_failed), (1, 0));
+
+        clock.set(START + 1830);
+        let _ = try_fetch_round(&ctx, INFO_HASH, &mut trackers, &now);
+        let sent = tracker.announces_since_last_look();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            !sent[0].contains("event="),
+            "started is sent once: {}",
+            sent[0]
+        );
     }
 
     #[test]
