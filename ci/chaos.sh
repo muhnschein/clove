@@ -129,14 +129,15 @@ else
         run show "$info_hash" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["state"])'
     }
     refused_while_unwritable() {
+        command=$1
         cp "$state/$info_hash.resume" "$work/resume.before"
         chmod u-w "$state"
         set +e
-        run "$@" >/dev/null 2>&1
+        run "$command" "$info_hash" >/dev/null 2>&1
         code=$?
         set -e
         chmod u+w "$state"
-        [ "$code" -ne 0 ] || fail "$1 reported success while the state directory was unwritable"
+        [ "$code" -ne 0 ] || fail "$command reported success while the state directory was unwritable"
         kill -0 "$daemon_pid" 2>/dev/null || fail "daemon died when the state directory became unwritable"
         run status >/dev/null || fail "daemon stopped answering after a failed state write"
         cmp -s "$work/resume.before" "$state/$info_hash.resume" || fail "resume file changed while writes were failing"
@@ -145,11 +146,11 @@ else
     run resume "$info_hash" >/dev/null || fail "resume failed with a writable state directory"
     running=$(torrent_state)
     [ "$running" != "paused" ] || fail "resume left the torrent paused"
-    refused_while_unwritable pause "$info_hash"
+    refused_while_unwritable pause
     [ "$(torrent_state)" = "$running" ] || fail "a failed pause changed the live state to $(torrent_state)"
 
     run pause "$info_hash" >/dev/null || fail "pause failed with a writable state directory"
-    refused_while_unwritable resume "$info_hash"
+    refused_while_unwritable resume
     [ "$(torrent_state)" = "paused" ] || fail "a failed resume left the torrent $(torrent_state)"
 
     kill "$daemon_pid" 2>/dev/null
