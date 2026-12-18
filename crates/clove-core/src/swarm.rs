@@ -1378,6 +1378,37 @@ mod tests {
     }
 
     #[test]
+    fn a_regular_announce_after_skipping_everything_is_no_completion() {
+        let net = MockNet::new();
+        let (_seeder, leecher, _sd, _ld) = seed_and_leech();
+        let seen = recording_tracker(&net);
+        let ep = net.endpoint();
+        let mut state = tracker::AnnounceState::new();
+        state.on_success(unix_now(), 3600, tracker::Event::Started);
+        leecher.set_piece_priorities(&[0; 4]);
+
+        let (_, _, sent) = announce_once(
+            &leecher,
+            "http://tracker.i2p/announce",
+            &state,
+            &tracker_target(),
+            &ep.dialer(),
+            &ep.dialer(),
+            &AnnouncerConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(sent, tracker::Event::Periodic);
+        let request = seen
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the announce request");
+        assert!(!request.contains("event="), "{request}");
+        assert!(
+            request.contains(&format!("&left={}&", 3 * BLOCK_LEN + 100)),
+            "{request}"
+        );
+    }
+
+    #[test]
     fn a_stopped_announce_reports_the_session_traffic() {
         let net = MockNet::new();
         let (seeder, leecher, _sd, _ld) = seed_and_leech();

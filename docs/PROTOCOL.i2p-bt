@@ -640,9 +640,14 @@ describing anything clove does.
     over 8 MiB is refused up front. Extension ids: clove advertises
     i2p_pex=1, ut_metadata=2 and replies to a peer using the ids that peer
     advertised (peers reply to us using ours). fetch_metadata drives the
-    magnet bootstrap: BT+extension handshake, request all pieces, verify,
-    then MetaInfo::from_info_dict. Verified in-tree over the mock (a client
-    fetches an info dict from a serving instance).
+    magnet bootstrap: BT+extension handshake, request pieces at most 16
+    outstanding, verify, then MetaInfo::from_info_dict. Serving side answers
+    64 requests per peer per maintenance tick, `reject` past that. So
+    fetcher keeps pieces it has, pauses on `reject` (1 s, doubling to 8 s),
+    asks again; gives up after 4 reject rounds with no piece between, or at
+    120 s deadline. Without this, metadata over 1 MiB failed between two
+    clove peers. Verified in-tree over the mock (a client fetches an info
+    dict from a serving instance, 64 and 65 pieces).
 
 4.7 [decided] **A BEP 3 request nobody answers is permanent unless you give it
     a deadline**, and two independent stalls follow from not having one. Found
@@ -1003,6 +1008,11 @@ describing anything clove does.
     it sees one. clove rebuilds its announcers on every session blip, so this
     was one phantom snatch per restart, per seeding torrent.
     `AnnounceState::already_complete` is the constructor for that case.
+
+    Tracker `completed` and `left` count every piece held, not the file
+    selection: skipping files downloads nothing, so a client holding part of
+    a torrent is no seed to the swarm. `stopped` carries same `uploaded`,
+    `downloaded` and `left` as a regular announce.
 
 5.2 [decided] Any query already present in the announce URL (e.g. postman's
     `/announce.php?...`) is preserved; clove appends its params with the

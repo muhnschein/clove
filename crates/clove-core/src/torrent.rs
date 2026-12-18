@@ -2000,26 +2000,50 @@ mod tests {
         );
     }
 
+    fn parked_waiter(torrent: &Arc<Torrent>) -> Receiver<bool> {
+        let (ready_tx, ready_rx) = sync_channel(1);
+        let (done_tx, done_rx) = sync_channel(1);
+        let waiter = Arc::clone(torrent);
+        std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let _ = done_tx.send(waiter.wait_complete(Duration::from_secs(60)));
+        });
+        ready_rx.recv().unwrap();
+        done_rx
+    }
+
     #[test]
     fn a_waiter_wakes_when_skipping_completes_the_selection() {
         let (torrent, _dir) = one_byte_torrent("wait-skip");
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let waiter = Arc::clone(&torrent);
-        let handle = std::thread::spawn(move || {
-            ready_tx.send(()).unwrap();
-            done_tx
-                .send(waiter.wait_complete(Duration::from_secs(60)))
-                .unwrap();
-        });
-        ready_rx.recv().unwrap();
+        let woken = parked_waiter(&torrent);
         torrent.set_piece_priorities(&[0]);
         assert_eq!(
-            done_rx.recv_timeout(Duration::from_secs(10)),
+            woken.recv_timeout(Duration::from_secs(10)),
             Ok(true),
             "the waiter was not woken by the priority change"
         );
-        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_waiter_wakes_when_the_last_piece_arrives() {
+        let (torrent, _dir) = one_byte_torrent("wait-piece");
+        let woken = parked_waiter(&torrent);
+        let (id, _rx) = seat_peer(&torrent, DestHash([1; 32]));
+        torrent.shared.on_message(id, &Message::Have(0));
+        torrent.shared.on_message(id, &Message::Unchoke);
+        torrent.shared.on_message(
+            id,
+            &Message::Piece {
+                index: 0,
+                begin: 0,
+                block: b"x".to_vec(),
+            },
+        );
+        assert_eq!(
+            woken.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the waiter was not woken by the completing piece"
+        );
     }
 
     #[test]
@@ -2576,14 +2600,19 @@ mod tests {
         assert_eq!(fetched.info_hash, meta.info_hash);
     }
 
-    #[test]
-    fn a_peer_that_keeps_rejecting_metadata_is_retried_then_given_up_on() {
-        let net = MockNet::new();
+    const QUICK_RETRY: MetadataRetry = MetadataRetry {
+        backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(4),
+        rounds: 3,
+    };
+
+    fn scripted_metadata_peer(
+        net: &MockNet,
+        mut answer: impl FnMut(&mut MockStream, u32) -> bool + Send + 'static,
+    ) -> (MockStream, std::thread::JoinHandle<()>) {
         let ep_s = net.endpoint();
         let s_dest = ep_s.dest();
-        let requests = Arc::new(AtomicU32::new(0));
-        let counted = Arc::clone(&requests);
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let Ok((mut peer, _from)) = ep_s.accept() else {
                 return;
             };
@@ -2591,45 +2620,112 @@ mod tests {
                 let Ok(Message::Extended { id: 5, payload }) = Message::parse(&body) else {
                     continue;
                 };
-                let Ok(MetadataMessage::Request { piece }) = MetadataMessage::parse(&payload)
-                else {
-                    continue;
-                };
-                counted.fetch_add(1, Ordering::SeqCst);
-                let reply = Message::Extended {
-                    id: OUR_METADATA_ID,
-                    payload: MetadataMessage::Reject { piece }.encode(),
-                };
-                if wire::write_message(&mut peer, &reply).is_err() {
+                if let Ok(MetadataMessage::Request { piece }) = MetadataMessage::parse(&payload)
+                    && !answer(&mut peer, piece)
+                {
                     return;
                 }
             }
         });
-        let mut stream = net
+        let stream = net
             .endpoint()
             .dialer()
             .dial(s_dest, Duration::from_secs(5))
             .unwrap();
         stream.set_timeouts(Some(Duration::from_secs(10)));
-        let mut asm = metadata::MetadataAssembler::new(METADATA_PIECE_LEN + 1).unwrap();
-        let quick = MetadataRetry {
-            backoff: Duration::from_millis(1),
-            max_backoff: Duration::from_millis(4),
-            rounds: 3,
+        (stream, handle)
+    }
+
+    fn send_metadata(peer: &mut MockStream, msg: &MetadataMessage) -> bool {
+        let frame = Message::Extended {
+            id: OUR_METADATA_ID,
+            payload: msg.encode(),
         };
-        let err = fetch_metadata_pieces(
-            &mut stream,
-            &mut asm,
-            5,
-            Instant::now() + Duration::from_secs(60),
-            &quick,
-        )
-        .unwrap_err();
+        wire::write_message(peer, &frame).is_ok()
+    }
+
+    fn zero_piece(piece: u32, total: usize) -> MetadataMessage {
+        let start = piece as usize * METADATA_PIECE_LEN;
+        MetadataMessage::Data {
+            piece,
+            total_size: u32::try_from(total).unwrap(),
+            data: vec![0; (total - start).min(METADATA_PIECE_LEN)],
+        }
+    }
+
+    #[test]
+    fn a_peer_that_keeps_rejecting_metadata_is_retried_then_given_up_on() {
+        let net = MockNet::new();
+        let requests = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&requests);
+        let (mut stream, peer) = scripted_metadata_peer(&net, move |peer, piece| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            send_metadata(peer, &MetadataMessage::Reject { piece })
+        });
+        let mut asm = metadata::MetadataAssembler::new(METADATA_PIECE_LEN + 1).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let err =
+            fetch_metadata_pieces(&mut stream, &mut asm, 5, deadline, &QUICK_RETRY).unwrap_err();
         assert_eq!(err.to_string(), "peer kept rejecting metadata pieces");
+        drop(stream);
+        peer.join().unwrap();
         assert_eq!(
             requests.load(Ordering::SeqCst),
-            2 * (quick.rounds + 1),
+            2 * (QUICK_RETRY.rounds + 1),
             "each round asks again for both pieces"
+        );
+    }
+
+    #[test]
+    fn a_peer_that_rejects_now_and_then_is_still_fetched_from() {
+        let net = MockNet::new();
+        let total = 8 * METADATA_PIECE_LEN;
+        let mut seen = 0u32;
+        let (mut stream, _peer) = scripted_metadata_peer(&net, move |peer, piece| {
+            seen += 1;
+            if seen.is_multiple_of(2) {
+                send_metadata(peer, &MetadataMessage::Reject { piece })
+            } else {
+                send_metadata(peer, &zero_piece(piece, total))
+            }
+        });
+        let mut asm = metadata::MetadataAssembler::new(total).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let lone_round = MetadataRetry {
+            rounds: 1,
+            ..QUICK_RETRY
+        };
+        fetch_metadata_pieces(&mut stream, &mut asm, 5, deadline, &lone_round).unwrap();
+        assert!(asm.is_complete());
+    }
+
+    #[test]
+    fn metadata_requests_stay_within_16_outstanding_for_a_quiet_200ms() {
+        let net = MockNet::new();
+        let total = 32 * METADATA_PIECE_LEN;
+        let (report, held) = sync_channel::<u32>(4);
+        let mut waiting: Vec<u32> = Vec::new();
+        let (mut stream, _peer) = scripted_metadata_peer(&net, move |peer, piece| {
+            waiting.push(piece);
+            if waiting.len() < 16 {
+                return true;
+            }
+            peer.set_timeouts(Some(Duration::from_millis(200)));
+            let extra = wire::read_frame(peer, 1 << 20).is_ok();
+            peer.set_timeouts(None);
+            let _ = report.send(u32::from(extra));
+            waiting
+                .drain(..)
+                .all(|p| send_metadata(peer, &zero_piece(p, total)))
+        });
+        let mut asm = metadata::MetadataAssembler::new(total).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        fetch_metadata_pieces(&mut stream, &mut asm, 5, deadline, &QUICK_RETRY).unwrap();
+        assert!(asm.is_complete());
+        let overflows: u32 = held.try_iter().sum();
+        assert_eq!(
+            overflows, 0,
+            "more requests arrived than the pipeline allows"
         );
     }
 
