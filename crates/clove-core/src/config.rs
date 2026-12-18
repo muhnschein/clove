@@ -225,8 +225,8 @@ impl Config {
 
         for (index, raw) in text.lines().enumerate() {
             let line = index + 1;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            let trimmed = without_comment(raw).trim();
+            if trimmed.is_empty() {
                 continue;
             }
             let (key, value) = match trimmed.split_once(char::is_whitespace) {
@@ -315,6 +315,17 @@ pub fn parse_seed_ratio(value: &str) -> Option<u64> {
     }
     let total = whole.checked_mul(1000)?.checked_add(milli)?;
     (total <= MAX_SEED_RATIO_MILLI).then_some(total)
+}
+
+fn without_comment(line: &str) -> &str {
+    let mut after_blank = true;
+    for (at, c) in line.char_indices() {
+        if c == '#' && after_blank {
+            return &line[..at];
+        }
+        after_blank = c.is_whitespace();
+    }
+    line
 }
 
 fn parse_count(value: &str) -> Option<usize> {
@@ -582,6 +593,59 @@ preallocate yes
         let d = defaults();
         assert!(Config::parse("preallocate yes\n", &d).unwrap().preallocate);
         assert!(!Config::parse("preallocate no\n", &d).unwrap().preallocate);
+    }
+
+    #[test]
+    fn a_trailing_comment_is_not_part_of_the_value() {
+        let d = defaults();
+        let text = "\
+sam_address 127.0.0.1:7657 # router
+data_dir /srv/clove # state lives here
+api_socket /run/clove.sock\t# socket
+ephemeral yes #throwaway
+preallocate no # sparse
+peer_limit 120 # global
+torrent_peer_limit 30\t#per torrent
+seed_ratio 1.5 # then stop
+seed_idle_minutes 30 # idle
+sandbox require # strict
+";
+        let c = Config::parse(text, &d).unwrap();
+        assert_eq!(c.sam_address, "127.0.0.1:7657");
+        assert_eq!(c.data_dir, PathBuf::from("/srv/clove"));
+        assert_eq!(c.api_socket, PathBuf::from("/run/clove.sock"));
+        assert!(c.ephemeral);
+        assert!(!c.preallocate);
+        assert_eq!(c.peer_limit, 120);
+        assert_eq!(c.torrent_peer_limit, 30);
+        assert_eq!(c.seed_ratio_milli, 1500);
+        assert_eq!(c.seed_idle_minutes, 30);
+        assert_eq!(c.sandbox, SandboxPolicy::Require);
+    }
+
+    #[test]
+    fn a_hash_inside_a_word_stays_part_of_the_value() {
+        let d = defaults();
+        let c = Config::parse("data_dir /srv/clove#2 # second\n", &d).unwrap();
+        assert_eq!(c.data_dir, PathBuf::from("/srv/clove#2"));
+        let c = Config::parse("  # indented comment\ndata_dir /srv/c#\n", &d).unwrap();
+        assert_eq!(c.data_dir, PathBuf::from("/srv/c#"));
+    }
+
+    #[test]
+    fn a_key_whose_value_is_only_a_comment_has_no_value() {
+        for text in [
+            "ephemeral # yes",
+            "data_dir\t#/srv/clove",
+            "sandbox #require",
+        ] {
+            match Config::parse(text, &defaults()) {
+                Err(Error::Line { line: 1, problem }) => {
+                    assert_eq!(problem, Problem::MissingValue, "{text:?}");
+                }
+                other => panic!("{text:?}: expected MissingValue, got {other:?}"),
+            }
+        }
     }
 
     #[test]

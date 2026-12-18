@@ -36,7 +36,14 @@ pair per line.
 Keys and values are separated by whitespace.
 Blank lines are ignored, and a
 .Sq #
-begins a comment that runs to the end of the line.
+at the start of a line or after whitespace begins a comment that runs to the
+end of the line, so a value cannot contain whitespace followed by
+.Sq # .
+A
+.Sq #
+inside a word, as in
+.Pa /srv/clove#2 ,
+is part of the value.
 There is no nesting, no quoting, and no include mechanism.
 .Pp
 An unknown key is a fatal error, as is a key given twice or a key with no
