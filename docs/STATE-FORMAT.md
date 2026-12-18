@@ -49,6 +49,9 @@ Adding a `.torrent`: `.resume` written after the first scan of existing data,
 then `.torrent` last. `.torrent` is the commit point: a pair only loads once
 both exist, so an add that failed or crashed mid-scan never comes back on
 restart. A magnet's promotion writes both at once (its `.magnet` is gone after).
+A `.torrent` that did not load (newer or damaged `.resume`) blocks adding or
+promoting the same hash, so a re-add never overwrites or deletes state an
+upgrade could still read.
 
 `<info-hash>` is the 40-character lowercase hex of the torrent's info-hash.
 The `.torrent` is stored byte-for-byte so the info dictionary (and thus the

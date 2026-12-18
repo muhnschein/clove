@@ -194,6 +194,10 @@ If the data already on disk cannot be checked, for instance because a
 directory stands where a file belongs, the add answers
 .Sy 500
 with the reason and nothing is added.
+A torrent whose saved state the daemon refused to load at start-up, for
+instance because a newer clove wrote it, cannot be added again:
+.Sy 409
+names the file, which is left untouched.
 .It Sy GET Pa /v1/torrents/ Ns Ar info-hash
 One torrent in detail: the summary fields plus
 .Sy private ,

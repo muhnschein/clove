@@ -343,6 +343,7 @@ pub(crate) enum AddError {
     Magnet(magnet::Error),
     NoTracker,
     Duplicate,
+    UnloadedState(PathBuf),
     NameClash(String),
     Io(io::Error),
 }
@@ -354,6 +355,12 @@ impl fmt::Display for AddError {
             AddError::Magnet(e) => write!(f, "{e}"),
             AddError::NoTracker => f.write_str(NO_TRACKER),
             AddError::Duplicate => write!(f, "torrent already added"),
+            AddError::UnloadedState(path) => write!(
+                f,
+                "{} is already saved for this torrent but did not load (the daemon log says \
+                 why); upgrade clove or move it and its .resume aside before adding again",
+                path.display()
+            ),
             AddError::NameClash(name) => write!(
                 f,
                 "a hosted torrent is already named {name:?}; two torrents with one name would \
@@ -736,6 +743,7 @@ where
         if self.torrents.contains_key(&info_hash) {
             return Err(AddError::Duplicate);
         }
+        self.refuse_unloaded_state(&info_hash)?;
         if self
             .torrents
             .values()
@@ -816,6 +824,7 @@ where
         if self.torrents.contains_key(&info_hash) || self.pending.contains_key(&info_hash) {
             return Err(AddError::Duplicate);
         }
+        self.refuse_unloaded_state(&info_hash)?;
         let options_path = self.magnet_options_path(&info_hash);
         atomic_write(&options_path, &encode_magnet_options(options)).map_err(AddError::Io)?;
         if let Err(e) = atomic_write(&self.magnet_path(&info_hash), uri.as_bytes()) {
@@ -824,6 +833,14 @@ where
         }
         self.insert_pending(magnet, options, now_unix_millis());
         Ok(info_hash)
+    }
+
+    fn refuse_unloaded_state(&self, info_hash: &[u8; 20]) -> Result<(), AddError> {
+        let torrent_path = self.state_dir.join(format!("{}.torrent", hex(info_hash)));
+        if torrent_path.symlink_metadata().is_ok() {
+            return Err(AddError::UnloadedState(torrent_path));
+        }
+        Ok(())
     }
 
     fn magnet_path(&self, info_hash: &[u8; 20]) -> PathBuf {
@@ -995,7 +1012,10 @@ where
             }
             Err(e) => {
                 if let Some(pending) = self.pending.get_mut(info_hash) {
-                    let retry = matches!(e, AddError::NameClash(_) | AddError::Io(_));
+                    let retry = matches!(
+                        e,
+                        AddError::NameClash(_) | AddError::Io(_) | AddError::UnloadedState(_)
+                    );
                     pending.metadata = retry.then(|| torrent_bytes.to_vec());
                     pending.progress.last_error = Some(if retry {
                         format!(
@@ -1163,14 +1183,21 @@ where
         scanned: io::Result<Bitfield>,
     ) -> Result<u32, ActionError> {
         let info_hash = job.info_hash;
-        let outcome = self
-            .record_scan(job, scanned)
-            .and_then(|count| self.publish(&info_hash).map(|()| count));
-        if outcome.is_err() && self.torrents.remove(&info_hash).is_some() {
-            let resume_path = self.state_dir.join(format!("{}.resume", hex(&info_hash)));
-            if let Err(e) = remove_file_ok(&resume_path) {
-                eprintln!("cloved: undoing the add of {}: {e}", hex(&info_hash));
+        let outcome = match self.record_scan(job, scanned) {
+            Ok(count) => {
+                let published = self.publish(&info_hash).map(|()| count);
+                if published.is_err() {
+                    let resume_path = self.state_dir.join(format!("{}.resume", hex(&info_hash)));
+                    if let Err(e) = remove_file_ok(&resume_path) {
+                        eprintln!("cloved: undoing the add of {}: {e}", hex(&info_hash));
+                    }
+                }
+                published
             }
+            Err(e) => Err(e),
+        };
+        if outcome.is_err() {
+            self.torrents.remove(&info_hash);
         }
         self.reconcile();
         outcome
@@ -3815,6 +3842,109 @@ mod tests {
             assert_eq!(reopened.listed(), 0, "{blocked}: the failed add came back");
             fs::remove_dir_all(block).unwrap();
         }
+    }
+
+    fn refuse_newer_resume(data: &TempDir, info_hash: &[u8; 20]) -> (Vec<u8>, Vec<u8>) {
+        let resume_path = state_file(data, info_hash, "resume");
+        let saved = fs::read(&resume_path).unwrap();
+        let current = format!("7:versioni{}e", clove_core::resume::VERSION);
+        let newer = format!("7:versioni{}e", clove_core::resume::VERSION + 1);
+        let text = String::from_utf8_lossy(&saved).into_owned();
+        assert!(text.contains(&current), "the resume file names its version");
+        let newer_resume = text.replacen(&current, &newer, 1).into_bytes();
+        fs::write(&resume_path, &newer_resume).unwrap();
+        (
+            fs::read(state_file(data, info_hash, "torrent")).unwrap(),
+            newer_resume,
+        )
+    }
+
+    #[test]
+    fn state_this_clove_refused_to_load_survives_a_re_add() {
+        let data = TempDir::new("refused-state");
+        let (_, bytes) = fixture("refused-state");
+        let info_hash = {
+            let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+            add_and_scan(&mut registry, &bytes)
+        };
+        let (torrent, resume) = refuse_newer_resume(&data, &info_hash);
+
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(registry.listed(), 0, "a newer resume file is refused");
+        assert!(matches!(
+            registry.add_torrent(&bytes, AddOptions::default()),
+            Err(AddError::UnloadedState(_))
+        ));
+        let magnet = magnet_for(&bytes).1;
+        assert!(matches!(
+            registry.add_magnet(&magnet, AddOptions::default()),
+            Err(AddError::UnloadedState(_))
+        ));
+        assert_eq!(registry.listed(), 0);
+        drop(registry);
+        let reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(reopened.listed(), 0);
+        assert_eq!(
+            fs::read(state_file(&data, &info_hash, "torrent")).unwrap(),
+            torrent
+        );
+        assert_eq!(
+            fs::read(state_file(&data, &info_hash, "resume")).unwrap(),
+            resume
+        );
+        assert!(!state_file(&data, &info_hash, "magnet").exists());
+    }
+
+    #[test]
+    fn a_promotion_onto_refused_state_leaves_it_alone() {
+        let data = TempDir::new("refused-promotion");
+        let (_, bytes) = fixture("refused-promotion");
+        let (info_hash, magnet) = magnet_for(&bytes);
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        registry.add_magnet(&magnet, AddOptions::default()).unwrap();
+        let generation = registry.claim_fetch(&info_hash).unwrap();
+        fs::write(state_file(&data, &info_hash, "torrent"), &bytes).unwrap();
+        fs::write(
+            state_file(&data, &info_hash, "resume"),
+            b"from a newer clove",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            registry.complete_magnet(&info_hash, generation, &bytes),
+            Err(AddError::UnloadedState(_))
+        ));
+        assert_eq!(registry.pending_hashes(), vec![info_hash]);
+        assert_eq!(
+            fs::read(state_file(&data, &info_hash, "resume")).unwrap(),
+            b"from a newer clove"
+        );
+        assert!(registry.retry_promotions().is_empty());
+
+        fs::remove_file(state_file(&data, &info_hash, "torrent")).unwrap();
+        fs::remove_file(state_file(&data, &info_hash, "resume")).unwrap();
+        assert_eq!(
+            registry.retry_promotions().len(),
+            1,
+            "moving the state aside lets the promotion through"
+        );
+    }
+
+    #[test]
+    fn a_failed_add_leaves_a_resume_file_it_did_not_write() {
+        let data = TempDir::new("foreign-resume");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (_, bytes) = fixture("foreign-resume");
+        let (info_hash, job) = registry.add_torrent(&bytes, AddOptions::default()).unwrap();
+        fs::write(state_file(&data, &info_hash, "resume"), b"not ours").unwrap();
+
+        let failed = registry.finish_add_scan(&job, Err(io::Error::other("disk on fire")));
+        assert!(failed.is_err());
+        assert_eq!(registry.listed(), 0);
+        assert_eq!(
+            fs::read(state_file(&data, &info_hash, "resume")).unwrap(),
+            b"not ours"
+        );
     }
 
     #[test]

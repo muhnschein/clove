@@ -859,6 +859,7 @@ fn add_torrent(request: &http::ServerRequest, daemon: &Arc<Daemon>) -> Response 
             }
             Err(e @ (AddError::Magnet(_) | AddError::NoTracker)) => error(400, &e.to_string()),
             Err(AddError::Duplicate) => error(409, "torrent already added"),
+            Err(e @ AddError::UnloadedState(_)) => error(409, &e.to_string()),
             Err(e) => error(500, &format!("adding magnet: {e}")),
         };
     }
@@ -884,7 +885,9 @@ fn add_torrent(request: &http::ServerRequest, daemon: &Arc<Daemon>) -> Response 
             error(400, &e.to_string())
         }
         Err(AddError::Duplicate) => error(409, "torrent already added"),
-        Err(e @ AddError::NameClash(_)) => error(409, &e.to_string()),
+        Err(e @ (AddError::NameClash(_) | AddError::UnloadedState(_))) => {
+            error(409, &e.to_string())
+        }
         Err(AddError::Io(e)) => error(500, &format!("adding torrent: {e}")),
     }
 }
