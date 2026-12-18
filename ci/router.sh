@@ -208,6 +208,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+stop_daemon() {
+    kill -TERM "$daemon_pid" 2>/dev/null
+    waited=0
+    while kill -0 "$daemon_pid" 2>/dev/null; do
+        waited=$((waited + 1))
+        if [ "$waited" -gt 100 ]; then
+            kill -KILL "$daemon_pid" 2>/dev/null
+            break
+        fi
+        sleep 0.1
+    done
+    daemon_pid=""
+}
+
 fail() {
     echo "router: FAIL: $*" >&2
     echo "--- daemon ---" >&2
@@ -297,23 +311,44 @@ leaked=$(grep -rlF --exclude=destination.key "$marker" "$XDG_DATA_HOME" "$work/d
 [ -z "$leaked" ] || fail "private key material found outside destination.key: $leaked"
 echo "router: private key stayed in destination.key"
 
-kill -TERM "$daemon_pid" 2>/dev/null
-waited=0
-while kill -0 "$daemon_pid" 2>/dev/null; do
-    waited=$((waited + 1))
-    if [ "$waited" -gt 100 ]; then
-        kill -KILL "$daemon_pid" 2>/dev/null
-        break
-    fi
-    sleep 0.1
-done
-daemon_pid=""
+stop_daemon
 [ "$trace" = yes ] && sleep 1
 
 if [ "$trace" = yes ]; then
     echo "router: --- post-init syscalls ---"
     analyze_trace "$work/trace.txt" || exit 1
 fi
+
+creates_before=$(grep -c "command: SESSION CREATE" "$work/sam.log")
+if [ "$trace" = yes ]; then
+    strace -D -f -n -qq -o "$work/restart-trace.txt" -s 200 "$cloved" >"$work/restart.log" 2>&1 &
+else
+    "$cloved" >"$work/restart.log" 2>&1 &
+fi
+daemon_pid=$!
+waited=0
+while ! grep -q "router connected" "$work/restart.log" 2>/dev/null; do
+    waited=$((waited + 1))
+    [ "$waited" -gt 200 ] && { cat "$work/restart.log" >>"$work/daemon.log"; fail "the restarted daemon never reported a connected router"; }
+    sleep 0.1
+done
+cat "$work/restart.log" >>"$work/daemon.log"
+stop_daemon
+
+if [ "$trace" = yes ]; then
+    sleep 1
+    echo "router: --- post-init syscalls after a restart with a saved key ---"
+    analyze_trace "$work/restart-trace.txt" || exit 1
+fi
+
+create=$(grep "command: SESSION CREATE" "$work/sam.log" | sed -n "$((creates_before + 1))p")
+case $create in
+*DESTINATION=TRANSIENT*) fail "the restarted daemon asked for a new identity instead of its saved key" ;;
+*DESTINATION=?*) ;;
+*) fail "the restarted daemon sent no SESSION CREATE with a destination: $create" ;;
+esac
+grep -qF "$marker" "$key_file" || fail "the restart replaced destination.key"
+echo "router: restart kept the saved identity"
 
 kill "$sam_pid" 2>/dev/null
 wait "$sam_pid" 2>/dev/null
