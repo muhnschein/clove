@@ -606,7 +606,7 @@ fn render_detail(value: &Value) -> String {
             ),
             "progress" => field
                 .as_f64()
-                .map_or_else(|| cell(field), |p| format!("{:.0}%", p * 100.0)),
+                .map_or_else(|| cell(field), |p| format!("{}%", percent(p))),
             _ => cell(field),
         };
         let _ = writeln!(out, "{key:<19}  {rendered}");
@@ -884,7 +884,22 @@ fn progress_cell(progress: Option<f64>) -> String {
     while bar.chars().count() < BAR_CELLS {
         bar.push('░');
     }
-    format!("{bar} {:>3}%", (fraction * 100.0) as u64)
+    format!("{bar} {:>3}%", percent(fraction))
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "display only: the value is clamped to 0..=99 before the cast"
+)]
+fn percent(fraction: f64) -> u64 {
+    if fraction >= 1.0 {
+        return 100;
+    }
+    if fraction.is_nan() || fraction <= 0.0 {
+        return 0;
+    }
+    (fraction * 100.0 + 1e-9).floor().min(99.0) as u64
 }
 
 fn field_str(item: &Value, key: &str) -> String {
@@ -1312,6 +1327,51 @@ mod tests {
             assert_eq!(progress_cell(Some(odd)).chars().count(), PROGRESS_WIDTH);
         }
         assert_eq!(progress_cell(None), "-");
+    }
+
+    #[test]
+    fn a_percentage_rounds_down_and_saves_100_for_every_piece() {
+        for pieces in 1u64..=1000 {
+            for have in 0..=pieces {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "test counts stay far below 2^52"
+                )]
+                let fraction = have as f64 / pieces as f64;
+                assert_eq!(
+                    percent(fraction),
+                    have * 100 / pieces,
+                    "{have} of {pieces} pieces"
+                );
+            }
+        }
+        for (odd, want) in [
+            (f64::NAN, 0),
+            (f64::NEG_INFINITY, 0),
+            (-1.0, 0),
+            (f64::INFINITY, 100),
+            (2.0, 100),
+            (1.0 - f64::EPSILON, 99),
+        ] {
+            assert_eq!(percent(odd), want, "{odd}");
+        }
+    }
+
+    #[test]
+    fn show_and_list_agree_on_a_download_one_piece_short() {
+        let item = obj(&[
+            ("name", Value::from("test")),
+            ("pieces", Value::UInt(201)),
+            ("have", Value::UInt(200)),
+            ("progress", Value::Float(200.0 / 201.0)),
+        ]);
+        let detail = render_detail(&item);
+        assert!(detail.contains("progress             99%\n"), "{detail}");
+        let list = render_list(&Value::Null, &Value::Array(vec![item]));
+        assert!(list.contains(" 99%  "), "{list}");
+        assert!(!detail.contains("100%") && !list.contains("100%"));
+        let done = render_detail(&obj(&[("progress", Value::Float(1.0))]));
+        assert!(done.contains("progress             100%\n"), "{done}");
     }
 
     #[test]
