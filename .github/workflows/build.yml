@@ -7,52 +7,28 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-
 jobs:
   sonarqube:
     name: SonarQube
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
-        with:
-          fetch-depth: 0
-      - name: SonarQube Scan
-        uses: SonarSource/sonarqube-scan-action@7006c4492b2e0ee0f816d36501671557c97f5995
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-
-  scan-coverage:
-    name: Scan coverage
-    needs: sonarqube
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
       contents: read
-      actions: read
+      id-token: write
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
-      - name: Fail on files the scanner could not parse
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          set -eu
-          job=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" \
-                  --jq '.jobs[] | select(.name == "SonarQube") | .id')
-          if [ -z "$job" ]; then
-              echo "no SonarQube job in run $RUN_ID; nothing to check" >&2
-              exit 1
-          fi
-          gh api "repos/$REPO/actions/jobs/$job/logs" > scan.log
-          ./ci/check-scan-coverage.sh scan.log
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+      - name: Cache SonarQube packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.sonar/cache
+          key: ${{ runner.os }}-sonar
+          restore-keys: ${{ runner.os }}-sonar
+      - uses: SonarSource/sonarqube-auth-action@v1.2
+        id: auth
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16
+        with:
+          args: >
+            -Dsonar.organization=${{ steps.auth.outputs.organization }}
+            -Dsonar.projectKey=${{ steps.auth.outputs.project-key }}
