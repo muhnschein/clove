@@ -445,6 +445,7 @@ fn spawn_persist_loop(daemon: &Arc<Daemon>) -> Result<(), String> {
         loop {
             std::thread::sleep(PERSIST_INTERVAL);
             lock(&daemon.registry).persist_progress();
+            recheck_reopened(&daemon);
             retry_magnets(&daemon);
         }
     })
@@ -516,6 +517,18 @@ fn scan_promoted(daemon: &Daemon, job: &registry::ScanJob) {
     match run_scan(daemon, job) {
         Ok(_) => eprintln!("cloved: magnet {hash} resolved; torrent added"),
         Err(e) => eprintln!("cloved: magnet {hash} resolved, but checking its data failed: {e}"),
+    }
+}
+
+fn recheck_reopened(daemon: &Daemon) {
+    let jobs = lock(&daemon.registry).take_rechecks();
+    for job in jobs {
+        if let Err(e) = run_scan(daemon, &job) {
+            eprintln!(
+                "cloved: re-verifying {} once its files opened: {e}",
+                registry::hex(job.info_hash())
+            );
+        }
     }
 }
 

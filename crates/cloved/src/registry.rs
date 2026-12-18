@@ -67,6 +67,7 @@ where
     pending: BTreeMap<[u8; 20], PendingMagnet>,
     next_generation: u64,
     network: Option<Network<D>>,
+    rechecks: Vec<ScanJob>,
 }
 
 struct PendingMagnet {
@@ -142,6 +143,12 @@ impl ScanJob {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    Confirmed,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wanted {
     Running,
     Paused(Why),
@@ -193,6 +200,7 @@ struct Hosted {
     banned_peers: usize,
     storage_error: Option<String>,
     start_error: Option<String>,
+    held: Held,
     inbound_peers: u64,
     announces_ok: u32,
     announces_failed: u32,
@@ -411,6 +419,7 @@ where
             pending: BTreeMap::new(),
             next_generation: 0,
             network: None,
+            rechecks: Vec::new(),
         };
         registry.load_all()?;
         Ok(registry)
@@ -460,6 +469,7 @@ where
                 eprintln!("cloved: starting {}: {e}", hex(&info_hash));
                 if let Some(hosted) = self.torrents.get_mut(&info_hash) {
                     hosted.start_error = Some(format!("opening the download files: {e}"));
+                    hosted.held = Held::Unconfirmed;
                 }
             }
         }
@@ -565,6 +575,17 @@ where
             &self.downloads_dir,
             self.limits.preallocate,
         )?);
+        if hosted.held == Held::Unconfirmed {
+            hosted.scanning = true;
+            hosted.start_error = None;
+            self.rechecks.push(ScanJob {
+                info_hash: *info_hash,
+                meta: hosted.meta.clone(),
+                downloads_dir: self.downloads_dir.clone(),
+                preallocate: self.limits.preallocate,
+            });
+            return Ok(());
+        }
         let torrent = Torrent::with_budget(
             &hosted.meta,
             storage,
@@ -775,6 +796,7 @@ where
             banned_peers: 0,
             storage_error: None,
             start_error: None,
+            held: Held::Confirmed,
             inbound_peers: 0,
             announces_ok: 0,
             announces_failed: 0,
@@ -918,6 +940,10 @@ where
 
     pub(crate) fn pending_hashes(&self) -> Vec<[u8; 20]> {
         self.pending.keys().copied().collect()
+    }
+
+    pub(crate) fn take_rechecks(&mut self) -> Vec<ScanJob> {
+        std::mem::take(&mut self.rechecks)
     }
 
     pub(crate) fn pending_scans(&self) -> Vec<ScanJob> {
@@ -1173,11 +1199,16 @@ where
         let have = match scanned {
             Ok(have) => have,
             Err(e) => {
-                hosted.storage_error = Some(format!("checking the data on disk: {e}"));
+                let why = format!("checking the data on disk: {e}");
+                if hosted.held == Held::Unconfirmed {
+                    hosted.start_error = Some(why.clone());
+                }
+                hosted.storage_error = Some(why);
                 return Err(ActionError::Io(e));
             }
         };
         hosted.storage_error = None;
+        hosted.held = Held::Confirmed;
         hosted.verified = have.clone();
         hosted.have = have;
         let count = hosted.have.count();
@@ -1450,6 +1481,7 @@ where
                 banned_peers: 0,
                 storage_error: None,
                 start_error: None,
+                held: Held::Confirmed,
                 inbound_peers: 0,
                 announces_ok: 0,
                 announces_failed: 0,
@@ -2316,9 +2348,34 @@ mod tests {
         registry.persist_progress();
         assert_eq!(
             state_and_storage_error(&mut registry, &info_hash),
+            ("verifying".to_owned(), None)
+        );
+        run_the_one_recheck(&mut registry, &info_hash);
+        assert_eq!(
+            state_and_storage_error(&mut registry, &info_hash),
             ("downloading".to_owned(), None)
         );
         assert!(registry.torrents[&info_hash].live.is_some());
+    }
+
+    fn run_the_one_recheck(registry: &mut Registry<MockDialer>, info_hash: &[u8; 20]) {
+        let jobs = registry.take_rechecks();
+        assert_eq!(jobs.len(), 1, "one recheck queued");
+        for job in jobs {
+            assert_eq!(job.info_hash(), info_hash);
+            let scanned = job.run();
+            registry
+                .finish_scan(&job, scanned)
+                .expect("the recheck publishes");
+        }
+        assert!(registry.take_rechecks().is_empty());
+    }
+
+    fn block_the_file(data: &TempDir, name: &str) -> PathBuf {
+        let blocker = data.0.join("downloads").join(name);
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("inside")).unwrap();
+        blocker
     }
 
     #[test]
@@ -2326,12 +2383,97 @@ mod tests {
         let net = MockNet::new();
         let data = TempDir::new("unopenable-complete");
         let (mut registry, info_hash) = hosted_with_data(&data, "unopenable-complete");
-        let blocker = data.0.join("downloads").join("unopenable-complete");
-        fs::remove_file(&blocker).unwrap();
-        fs::create_dir_all(blocker.join("inside")).unwrap();
+        block_the_file(&data, "unopenable-complete");
 
         attach_mock_network(&mut registry, &net);
         unopenable(&mut registry, &info_hash);
+    }
+
+    #[test]
+    fn held_pieces_whose_file_comes_back_empty_are_rechecked_not_seeded() {
+        let net = MockNet::new();
+        let data = TempDir::new("unopenable-emptied");
+        let (mut registry, info_hash) = hosted_with_data(&data, "unopenable-emptied");
+        let blocker = block_the_file(&data, "unopenable-emptied");
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
+
+        registry.detach_network();
+        fs::remove_dir_all(&blocker).unwrap();
+        attach_mock_network(&mut registry, &net);
+        assert_eq!(
+            state_and_have(&mut registry, &info_hash),
+            ("verifying".to_owned(), 4)
+        );
+        assert!(registry.torrents[&info_hash].live.is_none());
+
+        run_the_one_recheck(&mut registry, &info_hash);
+        assert_eq!(
+            state_and_have(&mut registry, &info_hash),
+            ("downloading".to_owned(), 0)
+        );
+        assert!(registry.torrents[&info_hash].live.is_some());
+    }
+
+    #[test]
+    fn held_pieces_whose_original_bytes_return_are_rechecked_and_seeded() {
+        let net = MockNet::new();
+        let data = TempDir::new("unopenable-restored");
+        let (mut registry, info_hash) = hosted_with_data(&data, "unopenable-restored");
+        let blocker = block_the_file(&data, "unopenable-restored");
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
+
+        registry.set_paused(&info_hash, true).unwrap();
+        fs::remove_dir_all(&blocker).unwrap();
+        fs::write(&blocker, fixture("unopenable-restored").0).unwrap();
+        registry.set_paused(&info_hash, false).unwrap();
+        assert_eq!(
+            state_and_have(&mut registry, &info_hash),
+            ("verifying".to_owned(), 4)
+        );
+
+        run_the_one_recheck(&mut registry, &info_hash);
+        assert_eq!(
+            state_and_have(&mut registry, &info_hash),
+            ("seeding".to_owned(), 4)
+        );
+        assert!(registry.torrents[&info_hash].live.is_some());
+    }
+
+    #[test]
+    fn a_recheck_that_cannot_read_the_files_keeps_the_torrent_stopped() {
+        let net = MockNet::new();
+        let data = TempDir::new("unopenable-again");
+        let (mut registry, info_hash) = hosted_with_data(&data, "unopenable-again");
+        let blocker = block_the_file(&data, "unopenable-again");
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
+
+        fs::remove_dir_all(&blocker).unwrap();
+        registry.persist_progress();
+        let jobs = registry.take_rechecks();
+        assert_eq!(jobs.len(), 1);
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("inside")).unwrap();
+        for job in jobs {
+            let scanned = job.run();
+            assert!(registry.finish_scan(&job, scanned).is_err());
+        }
+        let (state, why) = state_and_storage_error(&mut registry, &info_hash);
+        assert_eq!(state, "storage-error");
+        assert!(
+            why.as_deref()
+                .is_some_and(|w| w.starts_with("checking the data on disk: ")),
+            "storage_error {why:?}"
+        );
+        registry.persist_progress();
+        unopenable(&mut registry, &info_hash);
+        assert!(registry.take_rechecks().is_empty());
+        assert_eq!(
+            state_and_have(&mut registry, &info_hash),
+            ("storage-error".to_owned(), 4)
+        );
     }
 
     #[test]
