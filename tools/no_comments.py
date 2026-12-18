@@ -174,7 +174,7 @@ def rust_lines(text):
 
 def line_comment(path, line):
     ext = path.suffix
-    if path.name == ".gitignore" or ext in {".service", ".properties"}:
+    if path.name == ".gitignore" or ext in {".service", ".properties", ".conf"}:
         markers = {".service": "#;", ".properties": "#!"}.get(ext, "#")
         return line.lstrip().startswith(tuple(markers))
     if path.name == "Makefile" and not line.startswith("\t"):

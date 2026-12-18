@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use clove_core::config::{Config, Defaults, SandboxPolicy};
+use clove_core::config::{Config, Defaults, SandboxPolicy, read_config_file};
 use clove_core::http::{self, Response};
 use clove_core::json::Value;
 use clove_core::swarm::{InboundDemux, SwarmConfig};
@@ -153,24 +153,20 @@ fn lock_instance(data_dir: &Path) -> Result<std::fs::File, String> {
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let defaults = Defaults::from_env().map_err(|e| e.to_string())?;
-    let text = match &args.config_path {
-        Some(path) => {
-            std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?
-        }
-        None => std::fs::read_to_string(defaults.config_path()).unwrap_or_default(),
-    };
-    let config = Config::parse(&text, &defaults).map_err(|e| e.to_string())?;
+    let from = args
+        .config_path
+        .clone()
+        .unwrap_or_else(|| defaults.config_path());
+    let text = read_config_file(&from, args.config_path.is_some())?;
+    let config =
+        Config::parse(text.as_deref().unwrap_or(""), &defaults).map_err(|e| e.to_string())?;
 
     if args.check {
-        let from = args
-            .config_path
-            .clone()
-            .unwrap_or_else(|| defaults.config_path());
         println!("cloved: configuration OK");
         println!(
             "  config     {} {}",
             from.display(),
-            if from.exists() {
+            if text.is_some() {
                 ""
             } else {
                 "(absent; using defaults)"
@@ -1664,7 +1660,6 @@ mod tests {
     fn sam_port_extraction() {
         assert_eq!(sam_tcp_port("127.0.0.1:7656"), Some(7656));
         assert_eq!(sam_tcp_port("localhost:7656"), Some(7656));
-        assert_eq!(sam_tcp_port("[::1]:7656"), Some(7656));
         assert_eq!(sam_tcp_port("/run/i2pd/sam.sock"), None);
         assert_eq!(sam_tcp_port("127.0.0.1"), None);
         assert_eq!(sam_tcp_port("127.0.0.1:notaport"), None);

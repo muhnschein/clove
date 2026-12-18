@@ -92,7 +92,7 @@ class CommentTests(unittest.TestCase):
                 self.assertEqual(list(findings(Path("a.sh"), text)), expected)
 
     def test_line_comments(self):
-        for name in ("a.properties", ".gitignore", "a.service"):
+        for name in ("a.properties", ".gitignore", "a.service", "a.conf"):
             self.assertEqual(list(findings(Path(name), "  # comment\nkey=a#b")), [1])
         self.assertEqual(list(findings(Path("a.service"), "; comment")), [1])
 
