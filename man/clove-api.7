@@ -159,6 +159,8 @@ is one of
 .Pq complete but offline ,
 .Sy paused ,
 .Sy waiting-for-router ,
+.Sy storage-error
+.Pq the router is up but its download files cannot be opened; see Sy storage_error ; once they open, the pieces it held are verified again before it starts ,
 .Sy verifying
 .Pq its data is being hashed ,
 or
@@ -212,7 +214,7 @@ One torrent in detail: the summary fields plus
 .Sy banned_peers
 .Pq destinations dropped this run for serving bytes that failed verification ,
 .Sy storage_error
-.Pq present only when the disk refused a block; the download is stalled on the operator, not the swarm ,
+.Pq present only when the disk refused a block or the download files could not be opened; the download is stalled on the operator, not the swarm ,
 a
 .Sy files
 array

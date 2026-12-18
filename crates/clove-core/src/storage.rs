@@ -286,6 +286,50 @@ fn claim_blocks(file: &File, length: u64, components: &[String]) -> io::Result<(
     }
 }
 
+#[must_use]
+pub fn files_cover(meta: &MetaInfo, root: &Path, held: &crate::bitfield::Bitfield) -> bool {
+    let piece_length = u64::from(meta.piece_length);
+    let mut start = 0u64;
+    for entry in &meta.files {
+        let end = start.saturating_add(entry.length);
+        let needed = held_bytes_in(held, piece_length, start, end);
+        if needed > 0 && length_beneath(root, &entry.path).is_none_or(|len| len < needed) {
+            return false;
+        }
+        start = end;
+    }
+    true
+}
+
+fn held_bytes_in(held: &crate::bitfield::Bitfield, piece_length: u64, start: u64, end: u64) -> u64 {
+    if end <= start || piece_length == 0 {
+        return 0;
+    }
+    let first = start / piece_length;
+    let last = (end - 1) / piece_length;
+    (first..=last)
+        .rev()
+        .find(|&piece| u32::try_from(piece).is_ok_and(|index| held.has(index)))
+        .map_or(0, |piece| {
+            piece
+                .saturating_add(1)
+                .saturating_mul(piece_length)
+                .min(end)
+                - start
+        })
+}
+
+fn length_beneath(root: &Path, components: &[String]) -> Option<u64> {
+    use rustix::fs::{AtFlags, FileType, statat};
+
+    let (dir, last) = walk_beneath(root, components, false).ok()?;
+    let stat = statat(&dir, last, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return None;
+    }
+    u64::try_from(stat.st_size).ok()
+}
+
 pub fn remove_beneath(root: &Path, components: &[String]) -> io::Result<()> {
     use rustix::fs::{AtFlags, unlinkat};
 
@@ -350,6 +394,130 @@ mod tests {
             skipped_trackers: 0,
             raw_info: Arc::from([].as_slice()),
         }
+    }
+
+    type CoverCase = (&'static [u32], Option<u64>, Option<u64>, bool);
+
+    fn two_files_spanning_a_piece() -> MetaInfo {
+        let content: Vec<u8> = (0..50u8).collect();
+        meta_for(
+            vec![
+                FileEntry {
+                    path: vec!["d".into(), "a.bin".into()],
+                    length: 20,
+                },
+                FileEntry {
+                    path: vec!["d".into(), "b.bin".into()],
+                    length: 30,
+                },
+            ],
+            16,
+            &content,
+        )
+    }
+
+    fn holding(pieces: &[u32]) -> crate::bitfield::Bitfield {
+        let mut held = crate::bitfield::Bitfield::empty(4);
+        for &piece in pieces {
+            held.set(piece);
+        }
+        held
+    }
+
+    fn sized(dir: &TempDir, a: Option<u64>, b: Option<u64>) {
+        let sub = dir.0.join("d");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+        for (name, len) in [("a.bin", a), ("b.bin", b)] {
+            if let Some(len) = len {
+                File::create(sub.join(name)).unwrap().set_len(len).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn files_cover_only_the_bytes_of_held_pieces() {
+        let dir = TempDir::new();
+        let meta = two_files_spanning_a_piece();
+        let cases: &[CoverCase] = &[
+            (&[], None, None, true),
+            (&[0], Some(16), None, true),
+            (&[0], Some(15), None, false),
+            (&[0], None, Some(30), false),
+            (&[1], Some(20), Some(12), true),
+            (&[1], Some(19), Some(12), false),
+            (&[1], Some(20), Some(11), false),
+            (&[1], Some(20), None, false),
+            (&[2], None, Some(28), true),
+            (&[2], None, Some(27), false),
+            (&[3], Some(0), Some(30), true),
+            (&[3], Some(0), Some(29), false),
+            (&[0, 3], Some(16), Some(30), true),
+            (&[0, 3], Some(16), Some(12), false),
+        ];
+        for &(held, a, b, covered) in cases {
+            sized(&dir, a, b);
+            assert_eq!(
+                files_cover(&meta, &dir.0, &holding(held)),
+                covered,
+                "held {held:?}, a.bin {a:?}, b.bin {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_ending_on_a_piece_boundary_does_not_back_the_next_piece() {
+        let dir = TempDir::new();
+        let content: Vec<u8> = (0..50u8).collect();
+        let meta = meta_for(
+            vec![
+                FileEntry {
+                    path: vec!["d".into(), "a.bin".into()],
+                    length: 16,
+                },
+                FileEntry {
+                    path: vec!["d".into(), "b.bin".into()],
+                    length: 34,
+                },
+            ],
+            16,
+            &content,
+        );
+        sized(&dir, None, Some(16));
+        assert!(files_cover(&meta, &dir.0, &holding(&[1])));
+        assert!(!files_cover(&meta, &dir.0, &holding(&[0, 1])));
+    }
+
+    #[test]
+    fn files_cover_counts_only_a_regular_file_reached_without_links() {
+        let dir = TempDir::new();
+        let meta = two_files_spanning_a_piece();
+        let held = holding(&[0]);
+        let a = dir.0.join("d").join("a.bin");
+
+        sized(&dir, Some(20), None);
+        assert!(files_cover(&meta, &dir.0, &held));
+
+        sized(&dir, None, None);
+        std::fs::create_dir(&a).unwrap();
+        assert!(!files_cover(&meta, &dir.0, &held), "a directory");
+
+        sized(&dir, None, Some(30));
+        std::os::unix::fs::symlink(dir.0.join("d").join("b.bin"), &a).unwrap();
+        assert!(
+            !files_cover(&meta, &dir.0, &held),
+            "a symlink to a long file"
+        );
+
+        let _ = std::fs::remove_dir_all(dir.0.join("d"));
+        let elsewhere = TempDir::new();
+        std::fs::create_dir(elsewhere.0.join("d")).unwrap();
+        File::create(elsewhere.0.join("d").join("a.bin"))
+            .unwrap()
+            .set_len(20)
+            .unwrap();
+        std::os::unix::fs::symlink(elsewhere.0.join("d"), dir.0.join("d")).unwrap();
+        assert!(!files_cover(&meta, &dir.0, &held), "a symlinked directory");
     }
 
     #[test]

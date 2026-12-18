@@ -144,6 +144,12 @@ instead of a swarm being served pieces nobody checked. Writing `verified` as a
 copy of `have` — which clove did until 2026-07 — makes the field a lie and
 removes that protection entirely.
 
+Load also checks each file reaches the last byte its `verified` pieces need
+(`stat`, no hashing). File missing, short or not a regular file → whole torrent
+re-verified before start, so data deleted or truncated while the daemon was
+stopped is never served as held. Same-length altered bytes not caught here;
+`clove verify` covers that.
+
 The canonical encoder/decoder and its hostile-input tests live in
 `clove-core::resume`; this document tracks what that module guarantees.
 
