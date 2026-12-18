@@ -358,7 +358,7 @@ where
             pending: BTreeMap::new(),
             network: None,
         };
-        registry.load_all();
+        registry.load_all()?;
         Ok(registry)
     }
 
@@ -1060,20 +1060,15 @@ where
         Value::Array(items)
     }
 
-    fn load_all(&mut self) {
-        let Ok(entries) = fs::read_dir(&self.state_dir) else {
-            return;
-        };
-        let mut torrents = Vec::new();
-        let mut magnets = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            match path.extension().and_then(|e| e.to_str()) {
-                Some("torrent") => torrents.push(path),
-                Some("magnet") => magnets.push(path),
-                _ => {}
-            }
-        }
+    fn load_all(&mut self) -> io::Result<()> {
+        let (torrents, magnets) = fs::read_dir(&self.state_dir)
+            .and_then(|entries| state_files(entries.map(|entry| entry.map(|e| e.path()))))
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("listing {}: {e}", self.state_dir.display()),
+                )
+            })?;
         for path in torrents {
             if let Err(e) = self.load_one(&path) {
                 eprintln!("cloved: skipping {}: {e}", path.display());
@@ -1084,6 +1079,7 @@ where
                 eprintln!("cloved: skipping {}: {e}", path.display());
             }
         }
+        Ok(())
     }
 
     fn load_magnet(&mut self, path: &Path) -> Result<(), String> {
@@ -1379,6 +1375,22 @@ fn delete_downloads(downloads_dir: &Path, meta: &MetaInfo) -> io::Result<()> {
     }
     let _ = fs::remove_dir(downloads_dir.join(&meta.name));
     Ok(())
+}
+
+type StateFiles = (Vec<PathBuf>, Vec<PathBuf>);
+
+fn state_files(entries: impl IntoIterator<Item = io::Result<PathBuf>>) -> io::Result<StateFiles> {
+    let mut torrents = Vec::new();
+    let mut magnets = Vec::new();
+    for entry in entries {
+        let path = entry?;
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("torrent") => torrents.push(path),
+            Some("magnet") => magnets.push(path),
+            _ => {}
+        }
+    }
+    Ok((torrents, magnets))
 }
 
 fn remove_file_ok(path: &Path) -> Result<(), RemoveError> {
@@ -2239,6 +2251,50 @@ mod tests {
             !data.0.join("downloads/scanning-remove").exists(),
             "the data was not deleted"
         );
+    }
+
+    #[test]
+    fn an_unlistable_state_directory_fails_the_open_and_keeps_its_torrents() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipping: running as root, directory permissions are not enforced");
+            return;
+        }
+        let (_content, bytes) = fixture("unlistable-demo");
+        let data = TempDir::new("unlistable");
+        {
+            let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+            add_and_scan(&mut registry, &bytes);
+        }
+        let state = data.0.join("state");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o300)).unwrap();
+
+        let outcome = Registry::<MockDialer>::open(&data.0, Limits::default()).map(|r| r.count());
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let err = outcome.expect_err("an unlistable state directory opened as a registry");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string().contains(&state.display().to_string()),
+            "the error does not name the state directory: {err}"
+        );
+
+        assert_eq!(
+            Registry::<MockDialer>::open(&data.0, Limits::default())
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_failed_directory_entry_fails_the_listing() {
+        let entries = vec![
+            Ok(PathBuf::from("a.torrent")),
+            Err(io::Error::other("entry unreadable")),
+            Ok(PathBuf::from("b.magnet")),
+        ];
+        let err = state_files(entries).expect_err("a failed entry was skipped");
+        assert_eq!(err.to_string(), "entry unreadable");
     }
 
     #[test]
