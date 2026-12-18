@@ -15,10 +15,23 @@
 is the control program for
 .Xr cloved 8 ,
 an I2P-only BitTorrent daemon.
-It sends one request per invocation over the daemon's local HTTP API
-.Pq a unix socket by default
-and prints the reply as an aligned table, or verbatim JSON with
+It talks to the daemon's local HTTP API
+.Pq a unix socket by default ,
+one request per connection, and prints the reply as an aligned table, or
+verbatim JSON with
 .Fl -json .
+.Pp
+Most commands make a single request.
+The text forms of
+.Cm status
+and
+.Cm list
+make two, one for the daemon's status and one for the torrent listing, so the
+summary and the rows can describe slightly different moments.
+A listing position or
+.Fl -all
+costs one listing read before the command acts, and a command given several
+torrents sends one request for each of them.
 .Pp
 The socket path and the API token are read from the same configuration the
 daemon uses, so
