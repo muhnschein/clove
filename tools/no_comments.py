@@ -16,7 +16,9 @@ LITERAL = re.compile(RUST_LITERAL, re.S)
 HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_]\w*)\2")
 PYTHON = re.compile(r"\bpython3?\b")
 SHELL = {".sh", ".bash", ".zsh", ".fish"}
-HASH = {".toml", ".yaml", ".yml", ".dict"}
+TOML = ".toml"
+TOML_QUOTES = ('"""', "'''", '"', "'")
+HASH = {TOML, ".yaml", ".yml", ".dict"}
 DATA = {"LICENSE", "Cargo.lock", "docs/PROTOCOL.i2p-bt", "fuzz/seed-corpus.tar.gz"}
 
 
@@ -31,26 +33,27 @@ def python_lines(text):
 
 
 def starts_comment(line, i, suffix):
-    if suffix == ".toml" or i == 0 or line[i - 1].isspace():
+    if suffix == TOML or i == 0 or line[i - 1].isspace():
         return True
     return suffix in SHELL and line[i - 1] in ";|&()"
 
 
+def next_quote(line, i, quote):
+    if quote:
+        return None if line[i] == quote[-1] else quote
+    return "$'" if line[i] == "'" and line[i - 1:i] == "$" else line[i]
+
+
 def scan_hash(line, suffix, quote=None):
-    escaped = False
     heredocs = []
     i = 0
     while i < len(line):
-        char = line[i]
-        if escaped:
-            escaped = False
-        elif char == "\\" and (quote != "'" or suffix == ".fish"):
-            escaped = True
-        elif quote:
-            quote = None if char == quote[-1] else quote
-        elif char in "\"'":
-            quote = "$'" if char == "'" and line[i - 1:i] == "$" else char
-        elif char == "#" and starts_comment(line, i, suffix):
+        if line[i] == "\\" and (quote != "'" or suffix == ".fish"):
+            i += 2
+            continue
+        if quote or line[i] in "\"'":
+            quote = next_quote(line, i, quote)
+        elif line[i] == "#" and starts_comment(line, i, suffix):
             return True, None, heredocs
         elif suffix in SHELL and (heredoc := HEREDOC.match(line, i)):
             heredocs.append(heredoc)
@@ -94,29 +97,36 @@ def shell_lines(text, suffix):
             index = after
 
 
+def toml_string_step(line, i, quote):
+    if quote[0] == '"' and line[i] == "\\":
+        return i + 2, quote
+    if not line.startswith(quote, i):
+        return i + 1, quote
+    end = i + len(quote)
+    while len(quote) == 3 and line[end:end + 1] == quote[0]:
+        end += 1
+    return end, None
+
+
+def toml_scan(line, quote):
+    i = 0
+    while i < len(line):
+        if quote:
+            i, quote = toml_string_step(line, i, quote)
+        elif line[i] == "#":
+            return True, None
+        else:
+            quote = next((q for q in TOML_QUOTES if line.startswith(q, i)), None)
+            i += len(quote) if quote else 1
+    return False, quote
+
+
 def toml_lines(text):
     quote = None
     for number, line in enumerate(text.split("\n"), 1):
-        if quote not in ('"""', "'''"):
-            quote = None
-        i = 0
-        while i < len(line):
-            if quote is None and line[i] == "#":
-                yield number
-                break
-            if quote is None:
-                quote = next((q for q in ('"""', "'''", '"', "'") if line.startswith(q, i)), None)
-                i += len(quote) if quote else 1
-            elif quote[0] == '"' and line[i] == "\\":
-                i += 2
-            elif line.startswith(quote, i):
-                end = i + len(quote)
-                while len(quote) == 3 and line[end:end + 1] == quote[0]:
-                    end += 1
-                i = end
-                quote = None
-            else:
-                i += 1
+        comment, quote = toml_scan(line, quote if quote in TOML_QUOTES[:2] else None)
+        if comment:
+            yield number
 
 
 def rust_items(text, start=0):
@@ -183,7 +193,7 @@ def findings(path, text):
         yield from rust_lines(text)
     elif path.suffix == ".py":
         yield from python_lines(text)
-    elif path.suffix == ".toml":
+    elif path.suffix == TOML:
         yield from toml_lines(text)
     elif path.suffix in SHELL:
         yield from shell_lines(text, path.suffix)

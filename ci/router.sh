@@ -4,7 +4,8 @@ set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 analyze_trace() {
-    python3 - "$1" <<'PY'
+    trace_file=$1
+    python3 - "$trace_file" <<'PY'
 import ctypes, errno, os, re, signal, sys
 from collections import Counter
 
@@ -110,7 +111,8 @@ self_test() {
         fi
     }
     lacking() {
-        python3 - "$nr" "$root/ci/router.sh" --analyze "$1" <<'PY'
+        lacking_trace=$1
+        python3 - "$nr" "$root/ci/router.sh" --analyze "$lacking_trace" <<'PY'
 import ctypes, os, struct, sys
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -158,6 +160,7 @@ case "${1:-}" in
     self_test
     exit
     ;;
+*) ;;
 esac
 
 cloved="$root/target/debug/cloved"
