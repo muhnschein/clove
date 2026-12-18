@@ -156,8 +156,7 @@ impl Announcer {
 }
 
 pub fn announce_stopped<D, N>(
-    info_hash: [u8; 20],
-    peer_id: [u8; 20],
+    torrent: &Torrent,
     target: AnnounceTarget,
     dialer: D,
     naming: N,
@@ -166,20 +165,12 @@ pub fn announce_stopped<D, N>(
     D: I2pDialer + Send + 'static,
     N: I2pNamingLookup + Send + 'static,
 {
+    let snapshot = AnnounceSnapshot::of(torrent);
     let spawned = std::thread::Builder::new()
         .name("clove-goodbye".into())
         .spawn(move || {
             for url in &target.urls {
-                let params = tracker::AnnounceParams {
-                    info_hash,
-                    peer_id,
-                    uploaded: 0,
-                    downloaded: 0,
-                    left: 0,
-                    event: tracker::Event::Stopped,
-                    numwant: 0,
-                    our_dest_b64: &target.our_dest_b64,
-                };
+                let params = snapshot.params(tracker::Event::Stopped, 0, &target.our_dest_b64);
                 let Ok((host, request)) = tracker::build_announce(url, &params) else {
                     continue;
                 };
@@ -195,6 +186,45 @@ pub fn announce_stopped<D, N>(
         });
     if let Err(e) = spawned {
         eprintln!("clove: cannot start the goodbye-announce thread: {e}");
+    }
+}
+
+struct AnnounceSnapshot {
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    uploaded: u64,
+    downloaded: u64,
+    left: u64,
+}
+
+impl AnnounceSnapshot {
+    fn of(torrent: &Torrent) -> Self {
+        let (uploaded, downloaded) = torrent.stats();
+        AnnounceSnapshot {
+            info_hash: torrent.info_hash(),
+            peer_id: torrent.peer_id(),
+            uploaded,
+            downloaded,
+            left: torrent.bytes_missing(),
+        }
+    }
+
+    fn params<'a>(
+        &self,
+        event: tracker::Event,
+        numwant: u32,
+        our_dest_b64: &'a str,
+    ) -> tracker::AnnounceParams<'a> {
+        tracker::AnnounceParams {
+            info_hash: self.info_hash,
+            peer_id: self.peer_id,
+            uploaded: self.uploaded,
+            downloaded: self.downloaded,
+            left: self.left,
+            event,
+            numwant,
+            our_dest_b64,
+        }
     }
 }
 
@@ -216,7 +246,7 @@ fn announce_loop<D, N>(
     D: I2pDialer,
     N: I2pNamingLookup,
 {
-    let mut was_complete = torrent.is_complete();
+    let mut was_complete = torrent.is_seed();
     let mut states: Vec<tracker::AnnounceState> = target
         .urls
         .iter()
@@ -229,7 +259,7 @@ fn announce_loop<D, N>(
         })
         .collect();
     loop {
-        let complete = torrent.is_complete();
+        let complete = torrent.is_seed();
         if complete && !was_complete {
             for state in &mut states {
                 state.completion_due();
@@ -276,20 +306,8 @@ where
     D: I2pDialer,
     N: I2pNamingLookup,
 {
-    let complete = torrent.is_complete();
-    let left = torrent.bytes_left();
-    let (uploaded, downloaded) = torrent.stats();
-    let event = state.next_event(complete);
-    let params = tracker::AnnounceParams {
-        info_hash: torrent.info_hash(),
-        peer_id: torrent.peer_id(),
-        uploaded,
-        downloaded,
-        left,
-        event,
-        numwant: config.numwant,
-        our_dest_b64: &target.our_dest_b64,
-    };
+    let event = state.next_event(torrent.is_seed());
+    let params = AnnounceSnapshot::of(torrent).params(event, config.numwant, &target.our_dest_b64);
     let response = contact_tracker(url, &params, dialer, naming, config.dial_timeout)?;
     torrent.add_peers(&response.peers);
     Ok((response.interval, response.min_interval, event))
@@ -1278,6 +1296,129 @@ mod tests {
         announcer.shutdown();
         leech_swarm.shutdown();
         seed_swarm.shutdown();
+    }
+
+    fn recording_tracker(net: &MockNet) -> std::sync::mpsc::Receiver<String> {
+        let (report, seen) = std::sync::mpsc::sync_channel::<String>(8);
+        let tracker_ep = net.endpoint();
+        net.register_name("tracker.i2p", tracker_ep.dest());
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _from)) = tracker_ep.accept() {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).map(|n| n == 0).unwrap_or(true) {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                let _ = report.send(String::from_utf8_lossy(&head).into_owned());
+                let body = b"d8:intervali3600e5:peers0:e".to_vec();
+                let response = crate::http::Response::new(200, "text/plain", body);
+                let _ = stream.write_all(&response.encode());
+            }
+        });
+        seen
+    }
+
+    fn tracker_target() -> AnnounceTarget {
+        AnnounceTarget {
+            urls: vec!["http://tracker.i2p/announce".to_owned()],
+            our_dest_b64: "leecher-b64-dest".to_owned(),
+            piece_length: u64::from(BLOCK_LEN),
+            total_length: u64::from(3 * BLOCK_LEN + 100),
+        }
+    }
+
+    #[test]
+    fn skipping_every_missing_piece_sends_no_announce_within_a_second_and_stops_with_all_left() {
+        let net = MockNet::new();
+        let (_seeder, leecher, _sd, _ld) = seed_and_leech();
+        let seen = recording_tracker(&net);
+        let ep = net.endpoint();
+        let announcer = Announcer::spawn(
+            Arc::clone(&leecher),
+            tracker_target(),
+            ep.dialer(),
+            ep.dialer(),
+            AnnouncerConfig {
+                poll_interval: Duration::from_millis(50),
+                dial_timeout: Duration::from_secs(5),
+                numwant: 8,
+            },
+        );
+        let total = 3 * BLOCK_LEN + 100;
+        let first = seen
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a first announce");
+        assert!(first.contains("event=started"), "{first}");
+        assert!(first.contains(&format!("&left={total}&")), "{first}");
+
+        leecher.set_piece_priorities(&[0; 4]);
+        if let Ok(early) = seen.recv_timeout(Duration::from_secs(1)) {
+            panic!("skipping pieces announced as if they were downloaded: {early}");
+        }
+        announcer.shutdown();
+
+        announce_stopped(
+            &leecher,
+            tracker_target(),
+            ep.dialer(),
+            ep.dialer(),
+            Duration::from_secs(5),
+        );
+        let stopped = seen
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a stopped announce");
+        assert!(stopped.contains("event=stopped"), "{stopped}");
+        assert!(
+            stopped.contains(&format!("&left={total}&")),
+            "a stop must report what is still missing: {stopped}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_announce_reports_the_session_traffic() {
+        let net = MockNet::new();
+        let (seeder, leecher, _sd, _ld) = seed_and_leech();
+        let seen = recording_tracker(&net);
+        let seed_ep = net.endpoint();
+        let leech_ep = net.endpoint();
+        let seed_dest = seed_ep.dest();
+        let seed_swarm = Swarm::spawn(
+            Arc::clone(&seeder),
+            seed_ep.dialer(),
+            Some(seed_ep),
+            quick_config(),
+        );
+        leecher.add_peers(&[seed_dest]);
+        let leech_swarm = Swarm::dial_only(Arc::clone(&leecher), leech_ep.dialer(), quick_config());
+        assert!(
+            leecher.wait_complete(Duration::from_secs(20)),
+            "the download did not complete"
+        );
+        leech_swarm.shutdown();
+        seed_swarm.shutdown();
+
+        let (uploaded, downloaded) = leecher.stats();
+        assert_eq!(downloaded, u64::from(3 * BLOCK_LEN + 100));
+        announce_stopped(
+            &leecher,
+            tracker_target(),
+            leech_ep.dialer(),
+            leech_ep.dialer(),
+            Duration::from_secs(5),
+        );
+        let stopped = seen
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a stopped announce");
+        assert!(stopped.contains("event=stopped"), "{stopped}");
+        assert!(
+            stopped.contains(&format!(
+                "&uploaded={uploaded}&downloaded={downloaded}&left=0&numwant=0&"
+            )),
+            "the stop lost the session's traffic: {stopped}"
+        );
     }
 
     #[test]

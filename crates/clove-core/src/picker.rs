@@ -172,6 +172,19 @@ impl Picker {
     }
 
     #[must_use]
+    pub fn bytes_missing(&self) -> u64 {
+        (0..self.num_pieces)
+            .filter(|&i| !self.have.has(i))
+            .map(|i| u64::from(self.piece_len(i)))
+            .sum()
+    }
+
+    #[must_use]
+    pub fn has_all(&self) -> bool {
+        self.have.count() == self.num_pieces
+    }
+
+    #[must_use]
     pub fn mode(&self) -> Mode {
         self.mode
     }
@@ -661,6 +674,26 @@ mod tests {
         assert_eq!(p.bytes_left(), 0);
         assert!(p.is_complete(), "the wanted pieces are all held");
         p.check_invariants();
+    }
+
+    #[test]
+    fn tracker_accounting_counts_every_piece_not_held_whatever_is_selected() {
+        let piece = u64::from(BLOCK_LEN);
+        let total = 3 * piece + 100;
+        let mut p = Picker::new(4, BLOCK_LEN, total, Mode::RarestFirst);
+        p.set_piece_priorities(&[0, 0, 0, 0]);
+        assert_eq!(p.bytes_missing(), total);
+        assert!(!p.has_all());
+
+        p.set_have(3);
+        assert_eq!(p.bytes_missing(), 3 * piece);
+        p.set_have(0);
+        p.set_have(1);
+        assert_eq!(p.bytes_missing(), piece);
+        assert!(!p.has_all());
+        p.set_have(2);
+        assert_eq!(p.bytes_missing(), 0);
+        assert!(p.has_all());
     }
 
     #[test]

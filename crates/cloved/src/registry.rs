@@ -601,8 +601,7 @@ where
             let urls: Vec<String> = hosted.meta.trackers.iter().flatten().cloned().collect();
             if !urls.is_empty() {
                 clove_core::swarm::announce_stopped(
-                    *info_hash,
-                    network.peer_id,
+                    &live.torrent,
                     AnnounceTarget {
                         urls,
                         our_dest_b64: network.dest_b64.clone(),

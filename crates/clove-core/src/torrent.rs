@@ -442,6 +442,16 @@ impl Torrent {
         lock(&self.shared.state).picker.bytes_left()
     }
 
+    #[must_use]
+    pub fn is_seed(&self) -> bool {
+        lock(&self.shared.state).picker.has_all()
+    }
+
+    #[must_use]
+    pub fn bytes_missing(&self) -> u64 {
+        lock(&self.shared.state).picker.bytes_missing()
+    }
+
     pub fn sync_storage(&self) -> std::io::Result<Bitfield> {
         let before = self.have();
         self.shared.storage.sync_all()?;
