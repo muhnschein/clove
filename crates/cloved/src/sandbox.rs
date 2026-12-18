@@ -223,6 +223,7 @@ mod seccomp {
         libc::SYS_shutdown,
         libc::SYS_ppoll,
         libc::SYS_getpid,
+        libc::SYS_geteuid,
         libc::SYS_getrandom,
     ];
 
@@ -517,6 +518,15 @@ mod tests {
         let entries = std::fs::read_dir(&nested).expect("read_dir").count();
         assert!(entries > 0, "the directory listing came back empty");
         std::fs::remove_file(nested.join("state")).expect("unlink");
+
+        let key = dir.join("destination.key");
+        crate::write_private_file(&key, b"saved identity").expect("save a private file");
+        assert_eq!(
+            crate::read_private_file(&key)
+                .expect("read back a private file this process owns")
+                .as_deref(),
+            Some("saved identity")
+        );
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
         let worker = std::thread::Builder::new()

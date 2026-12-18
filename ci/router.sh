@@ -28,7 +28,9 @@ def unavailable_outside(number):
 
 
 lines = open(sys.argv[1], errors="replace").read().splitlines()
-call = re.compile(r"^(?:\[pid\s+\d+\]\s*|\d+\s+)?\[\s*(\d+)\]\s*([a-z0-9_]+)\(")
+call = re.compile(
+    r"^(?:\[pid\s+\d+\]\s*|\d+\s+)?\[\s*(\d+)\]\s*(<\.\.\.\s+)?([a-z0-9_]+)(?:\(|\s+resumed>)"
+)
 
 installed = re.compile(r"seccomp\(SECCOMP_SET_MODE_FILTER\b.*\)\s*=\s*0$")
 cut = next((i for i, l in enumerate(lines) if installed.search(l)), None)
@@ -43,8 +45,9 @@ for line in lines[cut + 1:]:
     m = call.match(line)
     if not m:
         continue
-    name = m.group(2)
-    seen[name] += 1
+    name = m.group(3)
+    if not m.group(2):
+        seen[name] += 1
     result = refused.search(line)
     if result:
         denied[name, result.group(1)] += 1
@@ -99,6 +102,8 @@ self_test() {
     printf '%s\n1  [%s] getppid() = -1 EPERM (Operation not permitted)\n' "$installed" "$nr" >"$tmp/eperm.txt"
     printf '%s\n1  [%s] getppid() = -1 ENOSYS (Function not implemented)\n' "$installed" "$nr" >"$tmp/enosys.txt"
     printf '%s\n1  [%s] close(3) = -1 ENOSYS (Function not implemented)\n' "$installed" "$close_nr" >"$tmp/close.txt"
+    printf '%s\n1  [%s] getppid( <unfinished ...>\n2  [%s] getppid() = 1\n1  [%s] <... getppid resumed>) = -1 EPERM (Operation not permitted)\n' \
+        "$installed" "$nr" "$nr" "$nr" >"$tmp/resumed.txt"
 
     status=0
     expect() {
@@ -143,6 +148,7 @@ PY
     expect 1 "a trace whose filter install failed" "never installed" analyze_trace "$tmp/failed-install.txt"
     expect 0 "a trace with no refusals" "permits every call" analyze_trace "$tmp/clean.txt"
     expect 1 "an EPERM refusal" "getppid EPERM x1" analyze_trace "$tmp/eperm.txt"
+    expect 1 "an EPERM refusal on a line strace resumed" "getppid EPERM x1" analyze_trace "$tmp/resumed.txt"
     expect 1 "an ENOSYS refusal of a call this system has" "getppid ENOSYS x1" \
         analyze_trace "$tmp/enosys.txt"
     expect 1 "an ENOSYS refusal of a call that fails here for its arguments" "close ENOSYS x1" \
@@ -201,6 +207,20 @@ cleanup() {
     rm -rf "$work"
 }
 trap cleanup EXIT
+
+stop_daemon() {
+    kill -TERM "$daemon_pid" 2>/dev/null
+    waited=0
+    while kill -0 "$daemon_pid" 2>/dev/null; do
+        waited=$((waited + 1))
+        if [ "$waited" -gt 100 ]; then
+            kill -KILL "$daemon_pid" 2>/dev/null
+            break
+        fi
+        sleep 0.1
+    done
+    daemon_pid=""
+}
 
 fail() {
     echo "router: FAIL: $*" >&2
@@ -291,23 +311,43 @@ leaked=$(grep -rlF --exclude=destination.key "$marker" "$XDG_DATA_HOME" "$work/d
 [ -z "$leaked" ] || fail "private key material found outside destination.key: $leaked"
 echo "router: private key stayed in destination.key"
 
-kill -TERM "$daemon_pid" 2>/dev/null
-waited=0
-while kill -0 "$daemon_pid" 2>/dev/null; do
-    waited=$((waited + 1))
-    if [ "$waited" -gt 100 ]; then
-        kill -KILL "$daemon_pid" 2>/dev/null
-        break
-    fi
-    sleep 0.1
-done
-daemon_pid=""
+stop_daemon
 [ "$trace" = yes ] && sleep 1
 
 if [ "$trace" = yes ]; then
     echo "router: --- post-init syscalls ---"
     analyze_trace "$work/trace.txt" || exit 1
 fi
+
+creates_before=$(grep -c "session reuses the saved key:" "$work/sam.log")
+if [ "$trace" = yes ]; then
+    strace -D -f -n -qq -o "$work/restart-trace.txt" -s 200 "$cloved" >"$work/restart.log" 2>&1 &
+else
+    "$cloved" >"$work/restart.log" 2>&1 &
+fi
+daemon_pid=$!
+waited=0
+while ! grep -q "router connected" "$work/restart.log" 2>/dev/null; do
+    waited=$((waited + 1))
+    [ "$waited" -gt 200 ] && { cat "$work/restart.log" >>"$work/daemon.log"; fail "the restarted daemon never reported a connected router"; }
+    sleep 0.1
+done
+cat "$work/restart.log" >>"$work/daemon.log"
+stop_daemon
+
+if [ "$trace" = yes ]; then
+    sleep 1
+    echo "router: --- post-init syscalls after a restart with a saved key ---"
+    analyze_trace "$work/restart-trace.txt" || exit 1
+fi
+
+reused=$(grep "session reuses the saved key:" "$work/sam.log" | sed -n "$((creates_before + 1))p")
+case $reused in
+*key:\ True) ;;
+*) fail "the restarted daemon did not offer its saved key: ${reused:-no SESSION CREATE}" ;;
+esac
+grep -qF "$marker" "$key_file" || fail "the restart replaced destination.key"
+echo "router: restart kept the saved identity"
 
 kill "$sam_pid" 2>/dev/null
 wait "$sam_pid" 2>/dev/null
