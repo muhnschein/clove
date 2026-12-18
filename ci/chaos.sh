@@ -88,7 +88,7 @@ while [ "$cycle" -le "$CYCLES" ]; do
     wait "$daemon_pid" 2>/dev/null || true
     kill -0 "$daemon_pid" 2>/dev/null && fail "the SIGKILL missed the daemon (pid $daemon_pid is still alive)"
     daemon_pid=""
-    kill "$churn_pid" 2>/dev/null
+    kill "$churn_pid" 2>/dev/null || true
     wait "$churn_pid" 2>/dev/null || true
     churn_pid=""
 
@@ -133,11 +133,16 @@ else
         cp "$state/$info_hash.resume" "$work/resume.before"
         chmod u-w "$state"
         set +e
-        run "$command" "$info_hash" >/dev/null 2>&1
+        run "$command" "$info_hash" >/dev/null 2>"$work/refused.err"
         code=$?
         set -e
         chmod u+w "$state"
-        [ "$code" -ne 0 ] || fail "$command reported success while the state directory was unwritable"
+        refused=$(cat "$work/refused.err")
+        [ "$code" -eq 1 ] || fail "$command exited $code, not 1, while the state directory was unwritable: $refused"
+        case "$refused" in
+        *"500"*"Permission denied"*) ;;
+        *) fail "$command did not fail on the state write: $refused" ;;
+        esac
         kill -0 "$daemon_pid" 2>/dev/null || fail "daemon died when the state directory became unwritable"
         run status >/dev/null || fail "daemon stopped answering after a failed state write"
         cmp -s "$work/resume.before" "$state/$info_hash.resume" || fail "resume file changed while writes were failing"
