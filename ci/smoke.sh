@@ -105,6 +105,41 @@ PY
 echo "smoke: config check"
 timeout 20 "$cloved" -C >/dev/null || fail "cloved -C failed"
 
+echo "smoke: only an absent default config means the defaults"
+absent_home="$work/absent-config-home"
+mkdir -p "$absent_home"
+out=$(XDG_CONFIG_HOME="$absent_home" timeout 20 "$cloved" -C) || fail "cloved -C without a config file failed"
+expect_contains "$out" "$absent_home/clove/clove.conf (absent; using defaults)" "cloved -C without a config file"
+
+dir_home="$work/dir-config-home"
+mkdir -p "$dir_home/clove/clove.conf"
+set +e
+out=$(XDG_CONFIG_HOME="$dir_home" timeout 20 "$cloved" -C 2>&1)
+code=$?
+set -e
+expect_status "$code" 1 "cloved -C with a directory at the default config path"
+expect_contains "$out" "reading $dir_home/clove/clove.conf: " "cloved -C names the unreadable default config"
+set +e
+out=$(XDG_CONFIG_HOME="$dir_home" timeout 20 "$clove" status 2>&1)
+code=$?
+set -e
+expect_status "$code" 1 "clove with a directory at the default config path"
+expect_contains "$out" "reading $dir_home/clove/clove.conf: " "clove names the unreadable default config"
+
+echo "smoke: a config file named with -c must exist"
+set +e
+out=$(timeout 20 "$cloved" -C -c "$absent_home/named.conf" 2>&1)
+code=$?
+set -e
+expect_status "$code" 1 "cloved -C -c with an absent file"
+expect_contains "$out" "reading $absent_home/named.conf: " "cloved names the absent file"
+set +e
+out=$(timeout 20 "$clove" -c "$absent_home/named.conf" status 2>&1)
+code=$?
+set -e
+expect_status "$code" 2 "clove -c with an absent file"
+expect_contains "$out" "reading $absent_home/named.conf: " "clove names the absent file"
+
 cat >"$work/limits.conf" <<EOF
 data_dir $work/limits-data
 peer_limit 80

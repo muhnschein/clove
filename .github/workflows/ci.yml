@@ -36,6 +36,7 @@ jobs:
       - run: ./ci/chaos.sh
       - run: sudo apt-get update && sudo apt-get install -y strace || true
       - run: ./ci/router.sh --trace
+      - run: ./ci/install.sh
 
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
