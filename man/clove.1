@@ -15,10 +15,23 @@
 is the control program for
 .Xr cloved 8 ,
 an I2P-only BitTorrent daemon.
-It sends one request per invocation over the daemon's local HTTP API
-.Pq a unix socket by default
-and prints the reply as an aligned table, or verbatim JSON with
+It talks to the daemon's local HTTP API
+.Pq a unix socket by default ,
+one request per connection, and prints the reply as an aligned table, or
+verbatim JSON with
 .Fl -json .
+.Pp
+Most commands make a single request.
+The text forms of
+.Cm status
+and
+.Cm list
+make two, one for the daemon's status and one for the torrent listing, so the
+summary and the rows can describe slightly different moments.
+A listing position or
+.Fl -all
+costs one listing read before the command acts, and a command given several
+torrents sends one request for each of them.
 .Pp
 The socket path and the API token are read from the same configuration the
 daemon uses, so
@@ -105,8 +118,11 @@ Talk to the daemon listening on
 instead of the configured socket.
 .It Fl -json
 Print the API's JSON reply unchanged.
-Accepted by every read-only command
-.Pq Cm status , Cm list , Cm show .
+Only the read-only commands
+.Pq Cm status , Cm list , Cm show
+have a JSON reply; any other command refuses
+.Fl -json
+with exit status 2 rather than printing text a script would fail to parse.
 .It Fl h , Fl -help
 Print a command summary and exit.
 .El
@@ -298,6 +314,17 @@ in
 .Xr clove.conf 5 .
 .Ar 0
 follows the configured value again.
+The ratio is written as in
+.Xr clove.conf 5 ,
+with at most three decimal places; anything else is refused before the
+daemon is asked.
+.Pp
+.Cm show
+reports the override as
+.Sy seed_ratio .
+A torrent that follows the configured value reads
+.Ql follows the daemon's seed_ratio
+there, whatever that value is.
 .Pp
 Raising it on a torrent that has already stopped for its ratio starts it back
 up, so the effect of the change is visible rather than waiting for a restart.
