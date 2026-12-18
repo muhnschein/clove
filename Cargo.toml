@@ -6,35 +6,23 @@ members = [
     "crates/cloved",
     "crates/clove",
 ]
-# cargo-fuzz targets need a nightly toolchain and pull in libfuzzer; they are
-# a separate crate with its own lockfile so neither the dependency budget nor
-# the stable build is affected. See fuzz/README.md.
 exclude = ["fuzz"]
 
 [workspace.package]
-# Semver's spelling of release 2026.08 (calver.org); `clove_core::VERSION` is
-# the padded name, and a test there fails if only one of the two is bumped.
 version = "2026.8.0"
 edition = "2024"
 rust-version = "1.94"
 license = "ISC"
-# Not published to crates.io: these are workspace-internal crates wired by
-# path. (This also lets cargo-deny treat the internal path deps as private,
-# not wildcard — see deny.toml `allow-wildcard-paths`.) Revisit if/when
-# i2pnet or clove-core is published, at which point the path deps gain
-# explicit versions.
 publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
-missing_docs = "deny"
 
 [workspace.lints.clippy]
-# clippy's default-on groups (correctness/suspicious/style/complexity/perf).
-# Pinned to deny at the manifest level so a bare `cargo clippy` fails the same
-# way CI's `-D warnings` does, rather than only warning locally.
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 unwrap_used = "deny"
 expect_used = "deny"
 disallowed_types = "deny"

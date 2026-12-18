@@ -1,53 +1,20 @@
-//! `clove.conf` parsing — doas/sshd discipline (SCOPE §3).
-//!
-//! One flat format: `key value` lines, `#` comments, no nesting. Unknown
-//! and duplicate keys are fatal: a typo'd option must fail startup loudly,
-//! never be silently ignored. An empty (or absent) file is the safe,
-//! working default — every key exists to *deviate* from a sane default.
-//!
-//! This module deliberately stores the SAM address as a string: the engine
-//! has no `std::net` vocabulary (Layer 1), so the loopback check here is
-//! textual and `i2pnet` performs the real parse at connect time.
-
 use std::fmt;
 use std::path::PathBuf;
 
-/// The SAM address assumed when the config doesn't say otherwise — the
-/// standard bridge address of a default-configured local router.
 pub const DEFAULT_SAM_ADDRESS: &str = "127.0.0.1:7656";
 
-/// Environment-derived default locations, separated from parsing so tests
-/// don't depend on the environment.
 #[derive(Clone, Debug)]
 pub struct Defaults {
-    /// XDG data home (`$XDG_DATA_HOME` or `~/.local/share`); the default
-    /// data directory is `<data_home>/clove`.
     pub data_home: PathBuf,
-    /// `$XDG_RUNTIME_DIR` when set; preferred home of the control socket.
     pub runtime_dir: Option<PathBuf>,
-    /// XDG config home (`$XDG_CONFIG_HOME` or `~/.config`); the default
-    /// config file is `<config_home>/clove/clove.conf`.
     pub config_home: PathBuf,
 }
 
 impl Defaults {
-    /// Resolve from `XDG_DATA_HOME`, `HOME`, and `XDG_RUNTIME_DIR`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NoHome`] when neither `XDG_DATA_HOME` nor `HOME` is set —
-    /// there is nowhere sane to keep state, and guessing would be worse.
     pub fn from_env() -> Result<Self, Error> {
         Self::from_vars(|key| std::env::var(key).ok())
     }
 
-    /// [`from_env`](Self::from_env) over any lookup, so the rules can be
-    /// tested without touching the process environment.
-    ///
-    /// The XDG base-directory spec is explicit that a relative value in any
-    /// `XDG_*` variable is invalid and must be ignored. Accepting one made
-    /// the data directory — and the Landlock rule around it — relative to
-    /// the daemon's working directory, which is wherever it was started from.
     fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, Error> {
         let nonempty = |key: &str| get(key).filter(|v| !v.is_empty());
         let xdg = |key: &str| nonempty(key).filter(|v| v.starts_with('/'));
@@ -73,116 +40,58 @@ impl Defaults {
         })
     }
 
-    /// Where `cloved` looks for its config file when `-c` is not given.
-    /// Absent is not an error: an empty config is the working default.
     #[must_use]
     pub fn config_path(&self) -> PathBuf {
         self.config_home.join("clove/clove.conf")
     }
 }
 
-/// Validated daemon configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// SAM bridge address: `host:port` (loopback unless overridden) or an
-    /// absolute unix-socket path.
     pub sam_address: String,
-    /// Client state directory (destination keys, resume data, torrents).
     pub data_dir: PathBuf,
-    /// Control socket path for the local HTTP API.
     pub api_socket: PathBuf,
-    /// Transient identity: never persist destination keys.
     pub ephemeral: bool,
-    /// Grow each file to its full length when a torrent is added, rather than
-    /// letting it become sparse as pieces land (SCOPE §4).
     pub preallocate: bool,
-    /// Ceiling on peer connections across *every* torrent at once.
     pub peer_limit: usize,
-    /// Ceiling on peer connections for any one torrent, applied under
-    /// [`peer_limit`](Config::peer_limit).
     pub torrent_peer_limit: usize,
-    /// Stop seeding at this uploaded/downloaded ratio, in **thousandths**;
-    /// `0` seeds without limit. Per-torrent overrides sit under it.
     pub seed_ratio_milli: u64,
-    /// Stop seeding after this many minutes with no peer attached; `0` never
-    /// stops.
     pub seed_idle_minutes: u64,
-    /// What to do when the Layer-2 self-restriction cannot be applied.
     pub sandbox: SandboxPolicy,
 }
 
-/// What `cloved` does when Landlock or `seccomp` does not apply (SCOPE §5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SandboxPolicy {
-    /// Apply what the kernel allows, report the rest, and run either way.
     #[default]
     BestEffort,
-    /// Refuse to start unless both Landlock and `seccomp` applied. Covers
-    /// Layer 2 only; the daemon cannot see whether Layer 3 took effect.
     Require,
 }
 
-/// Client-wide peer ceiling when the config does not say otherwise.
 pub const DEFAULT_PEER_LIMIT: usize = 200;
 
-/// Per-torrent peer ceiling when the config does not say otherwise. The
-/// long-standing `SwarmConfig::max_peers` default.
 pub const DEFAULT_TORRENT_PEER_LIMIT: usize = 50;
 
-/// Largest accepted seed ratio, in thousandths (1000 = 1.0).
-///
-/// A thousand-to-one is already far past any tracker's requirement; past this
-/// the value is a typo, and the same reasoning applies as to
-/// [`MAX_PEER_LIMIT`].
 pub const MAX_SEED_RATIO_MILLI: u64 = 1_000_000;
 
-/// Longest accepted seed idle limit, in minutes — a little over two months.
 pub const MAX_SEED_IDLE_MINUTES: u64 = 100_000;
 
-/// Why configuration was rejected. Messages are written for the operator:
-/// they name the line, the key, and what to do about it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Neither `XDG_DATA_HOME` nor `HOME` is set.
     NoHome,
-    /// A problem on a specific line of the config file.
-    Line {
-        /// 1-based line number.
-        line: usize,
-        /// What is wrong with it.
-        problem: Problem,
-    },
+    Line { line: usize, problem: Problem },
 }
 
-/// Per-line configuration problems.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Problem {
-    /// Key is not one clove knows; typos must fail startup loudly.
     UnknownKey(String),
-    /// Key given without a value.
     MissingValue,
-    /// Key set twice.
     DuplicateKey,
-    /// Boolean value other than `yes` or `no`.
     BadBool,
-    /// `sandbox` value other than `best-effort` or `require`.
     BadSandboxPolicy,
-    /// A count that is not a positive number, or is absurdly large.
     BadCount,
-    /// A ratio that is not a non-negative decimal, or is absurdly large.
     BadRatio,
-    /// SAM address is neither `host:port` nor an absolute socket path.
     BadSamAddress,
-    /// A path value that is not absolute.
     RelativePath,
-    /// A `sam_address` this build cannot actually dial.
-    ///
-    /// Separate from [`BadSamAddress`](Problem::BadSamAddress), which is about
-    /// shape: these are well-formed addresses the runtime has no way to honour,
-    /// and accepting them meant `cloved -C` approving a configuration that then
-    /// did something else — a unix path left the daemon running with no router
-    /// at all, and a remote host was quietly redirected to the same port on
-    /// `127.0.0.1`.
     UnsupportedSamTransport(&'static str),
 }
 
@@ -233,13 +142,6 @@ impl fmt::Display for Problem {
 
 impl std::error::Error for Error {}
 
-/// The keys as read so far, each with the line it came from, before defaults
-/// are applied.
-///
-/// A struct rather than a dozen locals in [`Config::parse`], so the per-key
-/// dispatch can live in its own function: the loop that reads lines and the
-/// table that interprets keys are separate jobs, and keeping them in one body
-/// is what pushed it past the length clippy will accept.
 #[derive(Default)]
 struct Draft {
     sam_address: Option<(usize, String)>,
@@ -255,7 +157,6 @@ struct Draft {
 }
 
 impl Draft {
-    /// Record one `key value` line, or say what is wrong with it.
     fn accept(&mut self, line: usize, key: &str, value: &str) -> Result<(), Error> {
         let at = |problem| Error::Line { line, problem };
         match key {
@@ -310,14 +211,6 @@ impl Draft {
 }
 
 impl Config {
-    /// Parse configuration text against environment-derived defaults.
-    /// Empty text yields the fully working default configuration.
-    ///
-    /// # Errors
-    ///
-    /// Any [`Problem`] with its line number: unknown or duplicate keys,
-    /// missing values, bad booleans, relative paths, or a non-loopback SAM
-    /// address without the explicit override.
     pub fn parse(text: &str, defaults: &Defaults) -> Result<Self, Error> {
         let mut draft = Draft::default();
 
@@ -353,12 +246,6 @@ impl Config {
         } = draft;
 
         let (sam_line, sam_address) = sam_address.unwrap_or((0, DEFAULT_SAM_ADDRESS.to_owned()));
-        // Refuse here what the runtime cannot do, rather than accepting it and
-        // doing something else. `cloved -C` exists to tell an operator their
-        // configuration is good; it should not say so about an address that
-        // leaves the daemon with no router, or one it will silently swap for a
-        // different host. `docs/PROTOCOL.i2p-bt` §2.1 records why the backend
-        // is loopback-only.
         if let Some(what) = unsupported_sam_transport(&sam_address) {
             return Err(Error::Line {
                 line: sam_line,
@@ -392,29 +279,8 @@ impl Config {
     }
 }
 
-/// Largest accepted value for either peer ceiling.
 pub const MAX_PEER_LIMIT: usize = 10_000;
 
-/// Parse a peer-count value: a plain decimal, at least 1, at most
-/// [`MAX_PEER_LIMIT`].
-///
-/// Zero is refused rather than read as "unlimited". A client configured to
-/// hold no peers at all is never what was meant, and the spelling for
-/// "as many as you like" is a large number, not an ambiguous one.
-/// Parse a ratio written the way a human writes one — `2`, `1.5`, `0.25` —
-/// into thousandths.
-///
-/// Hand-rolled rather than by `f64`: the config format is exact `key value`
-/// text, and a ratio that round-trips through a float can persist as
-/// `1499` where the operator wrote `1.5`. At most three decimal places, which
-/// is more precision than a seeding ratio has ever needed.
-///
-/// Public because the API takes ratios too, and one grammar for both is the
-/// point: `seed_ratio 1.5` in a config and `1.5` over the socket must mean the
-/// same number.
-///
-/// Returns `None` for anything that is not a ratio, or is past
-/// [`MAX_SEED_RATIO_MILLI`].
 #[must_use]
 pub fn parse_seed_ratio(value: &str) -> Option<u64> {
     let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
@@ -432,7 +298,6 @@ pub fn parse_seed_ratio(value: &str) -> Option<u64> {
     } else {
         whole.parse().ok()?
     };
-    // Right-pad to exactly three digits: "5" is 500 thousandths, not 5.
     let mut milli = 0u64;
     let mut digits = frac.bytes();
     for _ in 0..3 {
@@ -481,8 +346,6 @@ fn absolute(value: &str, line: usize) -> Result<PathBuf, Error> {
     }
 }
 
-/// Syntactic shape check: absolute path, or `host:port` with a numeric
-/// port in range. Says nothing about loopback-ness.
 fn looks_like_sam_address(value: &str) -> bool {
     if value.starts_with('/') {
         return true;
@@ -505,13 +368,9 @@ fn unsupported_sam_transport(value: &str) -> Option<&'static str> {
     None
 }
 
-/// Textual loopback check. Deliberately exact-match — `localhost` is the
-/// single permitted hostname anywhere in clove (SCOPE §5: no DNS), and
-/// exotic loopback spellings (`127.0.0.2`) don't get the benefit of the
-/// doubt.
 fn is_loopback_sam(value: &str) -> bool {
     if value.starts_with('/') {
-        return true; // unix socket: local by nature
+        return true;
     }
     match value.rsplit_once(':') {
         Some((host, _)) => matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
@@ -536,22 +395,15 @@ mod tests {
         let c = Config::parse("", &defaults()).unwrap();
         assert_eq!(c.sam_address, DEFAULT_SAM_ADDRESS);
         assert!(!c.ephemeral);
-        // Sparse by default: preallocation costs the full size at add time,
-        // which is a deviation an operator opts into, not basic function.
         assert!(!c.preallocate);
         assert_eq!(c.peer_limit, DEFAULT_PEER_LIMIT);
         assert_eq!(c.torrent_peer_limit, DEFAULT_TORRENT_PEER_LIMIT);
-        // Seeding without limit is the default: stopping is a deviation an
-        // operator opts into.
         assert_eq!(c.seed_ratio_milli, 0);
         assert_eq!(c.seed_idle_minutes, 0);
         assert_eq!(c.data_dir, PathBuf::from("/home/u/.local/share/clove"));
         assert_eq!(c.api_socket, PathBuf::from("/run/user/1000/clove.sock"));
     }
 
-    /// A relative `XDG_*` value is invalid per the spec and is ignored in
-    /// favour of the `$HOME` default. Config keys were already validated
-    /// absolute; the environment was the gap.
     #[test]
     fn relative_xdg_values_are_ignored() {
         let env = |vars: &'static [(&'static str, &'static str)]| {
@@ -572,7 +424,6 @@ mod tests {
         assert_eq!(d.config_home, PathBuf::from("/home/u/.config"));
         assert_eq!(d.runtime_dir, None);
 
-        // Absolute values are honoured, as before.
         let d = env(&[
             ("HOME", "/home/u"),
             ("XDG_DATA_HOME", "/data"),
@@ -584,8 +435,6 @@ mod tests {
         assert_eq!(d.config_home, PathBuf::from("/cfg"));
         assert_eq!(d.runtime_dir, Some(PathBuf::from("/run/user/1")));
 
-        // And with no HOME to fall back on, a relative XDG value is not a
-        // home either.
         assert_eq!(env(&[("XDG_DATA_HOME", "foo")]).err(), Some(Error::NoHome));
     }
 
@@ -629,8 +478,6 @@ preallocate yes
         assert!(c.preallocate);
     }
 
-    /// The sandbox policy, and in particular that the default is permissive.
-    /// Asserted so that changing it has to be somebody's decision.
     #[test]
     fn the_sandbox_policy_defaults_to_best_effort() {
         let d = defaults();
@@ -663,7 +510,6 @@ preallocate yes
             MAX_PEER_LIMIT
         );
 
-        // Zero is not "unlimited".
         for bad in [
             "peer_limit 0",
             "peer_limit -1",
@@ -690,14 +536,9 @@ preallocate yes
         assert_eq!(ratio("seed_ratio 1.5\n").unwrap(), 1500);
         assert_eq!(ratio("seed_ratio 0.25\n").unwrap(), 250);
         assert_eq!(ratio("seed_ratio 0.001\n").unwrap(), 1);
-        // A bare fraction, and a trailing dot, both mean what they look like.
         assert_eq!(ratio("seed_ratio .5\n").unwrap(), 500);
         assert_eq!(ratio("seed_ratio 3.\n").unwrap(), 3000);
-        // Zero is "seed without limit", the default, and is spelled the same
-        // way the config omits the key.
         assert_eq!(ratio("seed_ratio 0\n").unwrap(), 0);
-        // The fraction is padded, not parsed as an integer: `1.5` is 1500
-        // thousandths and not 1005.
         assert_ne!(ratio("seed_ratio 1.5\n").unwrap(), 1005);
 
         for bad in [
@@ -719,7 +560,6 @@ preallocate yes
 
         let idle = |text: &str| Config::parse(text, &d).map(|c| c.seed_idle_minutes);
         assert_eq!(idle("seed_idle_minutes 30\n").unwrap(), 30);
-        // Zero means never, so unlike a peer limit it is accepted.
         assert_eq!(idle("seed_idle_minutes 0\n").unwrap(), 0);
         assert!(idle("seed_idle_minutes -5\n").is_err());
         assert!(idle("seed_idle_minutes soon\n").is_err());
@@ -753,7 +593,6 @@ preallocate yes
             ("ephemeral maybe", Problem::BadBool),
             ("sandbox", Problem::MissingValue),
             ("sandbox maybe", Problem::BadSandboxPolicy),
-            // Near-misses: a silently-ignored typo here is the whole bug.
             ("sandbox yes", Problem::BadSandboxPolicy),
             ("sandbox required", Problem::BadSandboxPolicy),
             ("sandbox best_effort", Problem::BadSandboxPolicy),
@@ -779,8 +618,6 @@ preallocate yes
     #[test]
     fn a_sam_address_this_build_cannot_dial_is_refused() {
         let d = defaults();
-        // This build dials 127.0.0.1 and cannot do otherwise, so a remote
-        // bridge is refused rather than accepted and quietly redirected.
         assert_eq!(
             Config::parse("sam_address 10.0.0.2:7656\n", &d).unwrap_err(),
             Error::Line {
@@ -789,8 +626,6 @@ preallocate yes
             }
         );
 
-        // A unix socket is well-formed, was accepted, and left the daemon with
-        // no router at all — `cloved -C` said the configuration was good.
         assert_eq!(
             Config::parse("sam_address /run/sam.sock\n", &d).unwrap_err(),
             Error::Line {
@@ -801,13 +636,10 @@ preallocate yes
             }
         );
 
-        // Loopback spellings still pass, or the check above is just refusing
-        // everything.
         for addr in ["127.0.0.1:7656", "localhost:7656", "[::1]:7656"] {
             let text = format!("sam_address {addr}\n");
             assert!(Config::parse(&text, &d).is_ok(), "rejected {addr}");
         }
-        // Exotic loopback does not get the benefit of the doubt.
         assert!(Config::parse("sam_address 127.0.0.2:7656\n", &d).is_err());
     }
 }

@@ -1,42 +1,4 @@
 #!/bin/sh
-# Measure what AddressSanitizer costs and what it buys, per target.
-#
-#   ./ci/fuzz-sanitizer-ab.sh                    # every target, 120s per arm
-#   ./ci/fuzz-sanitizer-ab.sh --secs 300 magnet  # longer, one target
-#
-# Every crate in this workspace sets `unsafe_code = "forbid"`, so the bug class
-# ASan exists to find — reading or writing memory that is not ours — cannot
-# occur in the code under test. What it still does here is intercept `memcmp`
-# and friends, which is where libFuzzer's *auto*-dictionary comes from, and
-# catch memory errors inside dependencies. What it costs is throughput, and the
-# `extensions` measurement puts that at roughly 4x.
-#
-# It also costs the only false crash this fuzzer has ever produced: the RSS
-# growth behind that `oom-` artifact is ASan's allocator not returning freed
-# pages, so dropping the sanitizer retires that whole problem rather than
-# deferring it the way `-rss_limit_mb` does.
-#
-# That is a trade with numbers on both sides, so it gets measured rather than
-# argued, on the same footing as the dictionary experiment: equal wall clock
-# per arm, several RNG seeds, and a pristine copy of the committed seed corpus
-# for every single run so no arm inherits another's findings.
-#
-# Runs start from an EMPTY corpus, which is the correction the first version of
-# this script needed. Starting from the committed seed, both arms gained 0 edges
-# in every run — the seed already sits at each target's ceiling, so there was no
-# ground left for either arm to find and the coverage question got no signal at
-# all. From cold there is a whole corpus to rediscover, and how much of it an
-# arm rediscovers per second is exactly the question. `--warm` keeps the old
-# behaviour for the different question of whether more budget from the current
-# seed finds anything.
-#
-# The two arms do not have identical instrumentation — ASan inlines shadow
-# checks that sancov counts too, and the gap is large: on `json` the same corpus
-# reads 735 edges under address and 474 under none. So raw edge counts are not
-# comparable across arms, and this reports each arm's cold result as a fraction
-# of *its own* ceiling, measured by replaying the committed seed under that same
-# build. A ratio of like-for-like figures is comparable where the figures
-# themselves are not.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -115,7 +77,6 @@ emit ""
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 
-# Build both arms first, so a rebuild does not land inside a timed window.
 for arm in address none; do
     printf 'ab: building --sanitizer %s\n' "$arm" >&2
     for t in $TARGETS; do
@@ -131,8 +92,6 @@ for t in $TARGETS; do
     [ -f "fuzz/dicts/$t.dict" ] && dict="-dict=$PWD/fuzz/dicts/$t.dict"
     maxlen=$(./ci/fuzz.sh --max-len "$t")
 
-    # Unpack this target's slice of the committed seed once; each run gets a
-    # copy of it rather than a fresh extraction.
     rm -rf "$work/seed"
     mkdir -p "$work/seed"
     if [ -f fuzz/seed-corpus.tar.gz ]; then
@@ -141,15 +100,11 @@ for t in $TARGETS; do
 
     emit "$t"
     for arm in address none; do
-        # This arm's ceiling: what its own instrumentation counts for the whole
-        # committed seed, replayed without mutating anything. Only ever used as
-        # the denominator for this same arm.
         ceiling=''
         ref="$work/$t-$arm-ceiling"
         rm -rf "$ref"; mkdir -p "$ref"
         [ -d "$work/seed/corpus/$t" ] &&
             cp "$work/seed/corpus/$t"/* "$ref/" 2>/dev/null || true
-        # shellcheck disable=SC2086  # $dict is one flag or nothing
         cargo +nightly fuzz run --sanitizer "$arm" "$t" "$ref" -- $dict \
             -max_len="$maxlen" -runs=0 >"$work/$t.$arm.ceiling" 2>&1 || true
         ceiling=$(grep -oE 'INITED cov: [0-9]+' "$work/$t.$arm.ceiling" \
@@ -164,15 +119,12 @@ for t in $TARGETS; do
             corpus="$work/$t-$arm-$s"
             rm -rf "$corpus"
             mkdir -p "$corpus"
-            # Cold unless --warm: an arm handed the committed seed starts at
-            # the ceiling and can only report zero.
             if [ "$WARM" = yes ] && [ -d "$work/seed/corpus/$t" ]; then
                 cp "$work/seed/corpus/$t"/* "$corpus/" 2>/dev/null || true
             fi
 
             printf 'ab: %s --sanitizer %s seed %s\n' "$t" "$arm" "$s" >&2
             log="$work/$t.$arm.$s.log"
-            # shellcheck disable=SC2086  # $dict is one flag or nothing
             cargo +nightly fuzz run --sanitizer "$arm" "$t" "$corpus" -- $dict \
                 -max_total_time="$SECS" -max_len="$maxlen" -seed="$s" \
                 -print_final_stats=1 >"$log" 2>&1 || true

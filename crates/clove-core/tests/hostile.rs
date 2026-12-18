@@ -1,37 +1,11 @@
-//! Hostile-input sweep over every parser (`docs/SCOPE.md` §9).
-//!
-//! Each of clove's parsers reads bytes an attacker chooses: a peer's wire
-//! messages and extension payloads, a tracker's reply, a `.torrent` or magnet
-//! handed over by anyone, a resume file that may have been tampered with. The
-//! contract is uniform and absolute: **parse or return an error — never panic,
-//! never hang, never read out of bounds.**
-//!
-//! This test enforces that contract cheaply enough to run on every push. It
-//! takes a valid sample of each format, mutates it tens of thousands of ways
-//! with a deterministic PRNG, and feeds the result to the parser. A panic
-//! fails the test; the harness needs no unwind catching for that. Anything
-//! that parses successfully is additionally re-encoded and re-parsed, so a
-//! parser cannot "succeed" into a value its own encoder disagrees with.
-//!
-//! Deterministic on purpose: a failure here reproduces from the printed seed
-//! rather than being a once-in-a-blue-moon CI flake. Deep, coverage-guided
-//! fuzzing is the companion job in `fuzz/` (see `fuzz/README.md`); this is the
-//! part that runs everywhere, always, with no nightly toolchain.
-
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use clove_core::bencode::{self, Value as Ben};
 use clove_core::{extension, http, json, magnet, metadata, metainfo, pex, resume, tracker, wire};
 
-/// Mutations tried per seed input. Sized so the whole sweep stays well under a
-/// second in debug builds — it runs on every push, so it must never be the
-/// reason someone skips the test suite.
 const ROUNDS: usize = 3_000;
 
-/// xorshift64*, so a failing case reproduces exactly from its seed. Any small
-/// deterministic generator would do; this one is four lines and has no
-/// dependency.
 struct Rng(u64);
 
 impl Rng {
@@ -46,17 +20,11 @@ impl Rng {
         if n == 0 {
             return 0;
         }
-        // The modulus keeps the result below `n`, which is a usize already,
-        // so the conversion cannot fail on any target.
         usize::try_from(self.next() % n as u64).unwrap_or(0)
     }
 }
 
-/// Damage `input` in one of the ways a hostile or corrupt source plausibly
-/// would: flip a bit, overwrite a byte with an interesting value, truncate,
-/// extend, splice out a run, or duplicate one.
 fn mutate(rng: &mut Rng, input: &[u8]) -> Vec<u8> {
-    // Values that historically break length- and delimiter-driven parsers.
     const INTERESTING: [u8; 12] = [
         0x00, 0x01, 0x7F, 0x80, 0xFF, b'0', b'9', b'-', b':', b'e', b'i', b'd',
     ];
@@ -94,25 +62,18 @@ fn mutate(rng: &mut Rng, input: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Run `parse` over mutations of every seed. `parse` returning is the whole
-/// assertion: a panic, an overflow in a debug build, or a hang fails the test.
 fn sweep(name: &str, seeds: &[Vec<u8>], seed_value: u64, mut parse: impl FnMut(&[u8])) {
     assert!(!seeds.is_empty(), "{name}: no seed inputs");
     let mut rng = Rng(seed_value);
-    // The unmodified seeds first: a parser that cannot read its own valid
-    // input would make the mutation results meaningless.
     for seed in seeds {
         parse(seed);
     }
     for round in 0..ROUNDS {
         let seed = &seeds[rng.below(seeds.len())];
-        // Chain a few mutations so damage compounds beyond single-byte edits.
         let mut case = mutate(&mut rng, seed);
         for _ in 0..rng.below(3) {
             case = mutate(&mut rng, &case);
         }
-        // Printed only on failure, via the panic message location; the seed
-        // plus round number reproduces the exact case.
         let _ = (name, round);
         parse(&case);
     }
@@ -126,7 +87,6 @@ fn count_nodes(value: &Ben) -> usize {
     }
 }
 
-/// A valid, if minimal, bencoded torrent: one file, one piece.
 fn torrent_bytes() -> Vec<u8> {
     let mut info = BTreeMap::new();
     info.insert(b"length".to_vec(), Ben::Int(16_384));
@@ -171,14 +131,9 @@ fn bencode_survives_hostile_input() {
     ];
     sweep("bencode", &seeds, 0x5EED_0001, |case| {
         if let Ok(value) = bencode::decode(case) {
-            // A decoded value must survive a re-encode/decode round trip: the
-            // codec and the parser have to agree on what was read.
             let again =
                 bencode::decode(&bencode::encode(&value)).expect("re-encoded bencode must decode");
             assert_eq!(again, value, "bencode round trip disagreed");
-            // And it cannot be larger than its input allows: the node budget
-            // is the decoder's memory bound, and the sweep is where it would
-            // be caught lying.
             assert!(
                 count_nodes(&value) <= bencode::node_budget(case.len()),
                 "more values than the node budget for {} bytes",
@@ -194,12 +149,8 @@ fn metainfo_survives_hostile_input() {
     let seeds = vec![torrent_bytes()];
     sweep("metainfo", &seeds, 0x5EED_0002, |case| {
         if let Ok(meta) = metainfo::MetaInfo::parse(case) {
-            // Structural invariants any accepted torrent must satisfy — these
-            // are what the rest of the engine relies on.
             assert!(!meta.pieces.is_empty(), "accepted a torrent with no pieces");
             assert!(meta.piece_length > 0, "accepted a zero piece length");
-            // The caps the daemon's descriptors, the wire's bitfield and the
-            // announcer's cycle each rely on.
             assert!(meta.files.len() <= metainfo::MAX_FILES);
             assert!(meta.pieces.len() <= metainfo::MAX_PIECES as usize);
             assert!(
@@ -208,8 +159,6 @@ fn metainfo_survives_hostile_input() {
             );
             let sum: u64 = meta.files.iter().map(|f| f.length).sum();
             assert_eq!(sum, meta.total_length, "file lengths disagree with total");
-            // No two files may land on the same path, and none may sit where
-            // another wants a directory: either aliases bytes on disk.
             let mut paths: Vec<&[String]> = meta.files.iter().map(|f| f.path.as_slice()).collect();
             paths.sort_unstable();
             for pair in paths.windows(2) {
@@ -230,12 +179,6 @@ fn metainfo_survives_hostile_input() {
                     );
                 }
             }
-            // What the parser accepts, the display layer must be able to make
-            // safe. These are separate jobs — `check_component` refuses what a
-            // *path* must not contain and has no opinion about `ESC`, which is
-            // right — so the guarantee is a joint one, and this is the seam it
-            // lives on. It was not held: a torrent's file path went to the
-            // daemon's stderr verbatim, escape sequences and all.
             for part in meta.files.iter().flat_map(|f| &f.path) {
                 let shown = clove_core::text::scrub(part);
                 assert!(
@@ -280,24 +223,15 @@ fn json_survives_hostile_input() {
             .as_bytes()
             .to_vec(),
         b"{}".to_vec(),
-        // Numbers at the edges of every representation the parser picks
-        // between. The variant a literal lands in has to survive its own
-        // encoder, and a magnitude past f64 has to be refused outright —
-        // both were fuzz findings the seeds above were too tame to reach.
         b"[1e15,911111111111111111e1,-1e308,123456789012345678901234567890,1e400,0.5]".to_vec(),
     ];
     sweep("json", &seeds, 0x5EED_0004, |case| {
-        // The parser takes &str; invalid UTF-8 is the caller's problem, so
-        // feed it both the lossy form and, when valid, the exact bytes.
         if let Ok(text) = std::str::from_utf8(case)
             && let Ok(value) = json::parse(text)
         {
             let encoded = value.encode();
             let again = json::parse(&encoded).expect("re-encoded JSON parses");
             assert_eq!(again, value, "JSON round trip disagreed");
-            // `clove --json` prints this verbatim, and a terminal acts on a
-            // C1 control as it would on ESC: nothing the encoder writes may
-            // be one.
             assert!(
                 !encoded.chars().any(char::is_control),
                 "the JSON encoder emitted a control character"
@@ -334,10 +268,6 @@ fn tracker_responses_survive_hostile_input() {
     ];
     sweep("tracker", &seeds, 0x5EED_0006, |case| {
         if let Ok(response) = tracker::parse_response(case) {
-            // A tracker may hand back a nonsense interval — 0, or one second.
-            // The parser deliberately passes it through rather than throwing
-            // away the peers; the protection is the scheduler's floor, so
-            // assert *that*, which is the invariant that actually matters.
             let mut state = tracker::AnnounceState::new();
             let now = 1_000_000u64;
             state.on_success(now, response.interval, tracker::Event::Periodic);
@@ -346,7 +276,6 @@ fn tracker_responses_survive_hostile_input() {
                 !state.due(now + floor - 1),
                 "a hostile interval got us announcing inside the {floor}s floor"
             );
-            // And the ceiling: an interval cannot mean "never again".
             let ceiling = tracker::MAX_ANNOUNCE_INTERVAL.as_secs();
             assert!(
                 state.due(now + ceiling),
@@ -367,21 +296,19 @@ fn tracker_responses_survive_hostile_input() {
 #[test]
 fn wire_messages_survive_hostile_input() {
     let seeds = vec![
-        vec![0u8],                                         // choke
-        vec![4, 0, 0, 0, 7],                               // have
-        vec![5, 0xFF, 0x0F],                               // bitfield
-        vec![6, 0, 0, 0, 1, 0, 0, 0x40, 0, 0, 0, 0x40, 0], // request
+        vec![0u8],
+        vec![4, 0, 0, 0, 7],
+        vec![5, 0xFF, 0x0F],
+        vec![6, 0, 0, 0, 1, 0, 0, 0x40, 0, 0, 0, 0x40, 0],
         {
             let mut piece = vec![7, 0, 0, 0, 2, 0, 0, 0, 0];
             piece.extend_from_slice(&[0x5A; 64]);
             piece
         },
-        vec![20, 0, b'd', b'e'], // extended handshake
+        vec![20, 0, b'd', b'e'],
     ];
     sweep("wire", &seeds, 0x5EED_0007, |case| {
         let _ = wire::Message::parse(case);
-        // The handshake parser takes a fixed-size buffer; give it one built
-        // from the case so length handling is exercised too.
         let mut buf = [0u8; wire::HANDSHAKE_LEN];
         let take = case.len().min(wire::HANDSHAKE_LEN);
         buf[..take].copy_from_slice(&case[..take]);
@@ -404,7 +331,6 @@ fn extension_payloads_survive_hostile_input() {
 
     sweep("pex", &[pex_payload], 0x5EED_0008, |case| {
         if let Ok(message) = pex::PexMessage::parse(case) {
-            // Whole destination hashes only, and the spam cap must hold.
             assert!(message.added.len() + message.dropped.len() <= pex::MAX_PEX_PEERS);
         }
     });
@@ -428,11 +354,7 @@ fn magnet_uris_survive_hostile_input() {
         let text = String::from_utf8_lossy(case);
         if let Ok(link) = magnet::Magnet::parse(&text) {
             assert!(link.trackers.len() <= metainfo::MAX_TRACKERS);
-            // Every surviving tracker must be an I2P URL: the clearnet filter
-            // is a security property, not a nicety.
             for url in &link.trackers {
-                // Hostnames are case-insensitive, so ".i2P" is a legitimate
-                // I2P host; compare the way the filter itself does.
                 assert!(
                     url.to_ascii_lowercase().contains(".i2p"),
                     "magnet parser kept a non-I2P tracker: {url}"

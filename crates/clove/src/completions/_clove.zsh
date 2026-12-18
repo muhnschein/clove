@@ -1,6 +1,4 @@
 #compdef clove
-# clove(1) zsh completion.
-# Install: clove completions zsh > "${fpath[1]}/_clove"
 _clove() {
     local -a cmds
     cmds=(status list show add remove pause resume verify priorities sequential seed-ratio completions)
@@ -12,9 +10,6 @@ _clove() {
                 add) _files ;;
                 completions) _values 'shell' bash zsh fish ;;
                 sequential) [[ $CURRENT -eq 3 ]] && _values 'setting' on off ;;
-                # Torrents are named by info-hash or a unique prefix, which
-                # nothing here can enumerate without talking to the daemon;
-                # the flags are what completion can usefully offer.
                 remove) _values 'flag' --all --data ;;
                 pause|resume|verify) _values 'flag' --all ;;
             esac

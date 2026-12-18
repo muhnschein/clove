@@ -1,28 +1,4 @@
 #!/bin/sh
-# Per-function coverage of the parsers, from the committed seed corpus.
-#
-#   ./ci/fuzz-coverage.sh              # every target, writes a report
-#   ./ci/fuzz-coverage.sh magnet wire  # just these
-#   ./ci/fuzz-coverage.sh --out -      # to stdout
-#
-# The sweep reports edge *counts*, which say how much a run learned but not how
-# much of the parser it ever reached. Those are different questions, and the
-# second is the one that catches a target too narrow to exercise its own
-# subject: `wire` sat at a plateau for three sweeps while `read_frame` was not
-# fuzzed at all, and the `extensions` PEX-cap assertion could not fail in any
-# run ever done. Both were found by somebody happening to look. A function
-# reading "never entered" here is that same class of problem, found on purpose.
-#
-# So the number to act on is not the percentage. It is the list of functions a
-# "saturated" target has never once entered.
-#
-# Needs nightly, cargo-fuzz and llvm-tools-preview:
-#   rustup component add llvm-tools-preview --toolchain nightly
-# `cargo install rustfilt` is optional and only makes the symbol names legible.
-#
-# It does *not* need cargo-binutils. An earlier version of this script probed
-# for `cargo cov`, which is that crate's shim rather than anything rustup
-# installs, and then told the operator to add a component they already had.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -53,10 +29,6 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$TARGETS" ] || TARGETS="$TARGETS_ALL"
 
-# The source a target is *about*. Coverage over the whole workspace would be
-# dominated by code no target claims to reach, which makes the figure
-# unactionable; this is the file whose uncovered functions are that target's
-# problem to answer for.
 subject_for() {
     case "$1" in
         bencode)    echo 'crates/clove-core/src/bencode.rs' ;;
@@ -68,7 +40,6 @@ subject_for() {
         tracker)    echo 'crates/clove-core/src/tracker.rs' ;;
         magnet)     echo 'crates/clove-core/src/magnet.rs' ;;
         dest)       echo 'crates/i2pnet/src/addr.rs' ;;
-        # The one target with three subjects, which is also why it is slow.
         extensions) echo 'crates/clove-core/src/pex.rs crates/clove-core/src/metadata.rs crates/clove-core/src/extension.rs' ;;
         *) echo '' ;;
     esac
@@ -88,10 +59,6 @@ if ! command -v cargo-fuzz >/dev/null 2>&1; then
     echo "coverage: needs cargo-fuzz: cargo install cargo-fuzz --locked" >&2
     exit 1
 fi
-# The llvm-tools component installs its binaries beside the toolchain rather
-# than on PATH, so look there. `cargo cov` would find them too, but that shim
-# belongs to cargo-binutils — a separate `cargo install` — so probing for it
-# reports a missing rustup component when the real gap is a cargo one.
 llvm_tool() {
     d="$(rustc +nightly --print target-libdir 2>/dev/null)/../bin"
     if [ -x "$d/$1" ]; then
@@ -108,9 +75,6 @@ LLVM_COV=$(llvm_tool llvm-cov) || {
     echo "  (looked in $(rustc +nightly --print target-libdir 2>/dev/null)/../bin and on PATH)" >&2
     exit 1
 }
-# A system llvm-cov is a different version from the rustc that wrote the
-# profile, and the profile format is versioned: mismatches fail late, with a
-# message about an unsupported profile rather than about the tool.
 case "$LLVM_COV" in
     *rustlib*) ;;
     *) echo "coverage: warning: using $LLVM_COV, which is not the toolchain's." >&2
@@ -138,8 +102,6 @@ emit "Regions reached by replaying the committed seed corpus — no mutation, so
 emit "this is the floor every run starts from, not what a run reaches."
 emit ""
 
-# Seed the corpus the way a run does, so the figure belongs to the committed
-# seed rather than to whatever the working tree has accumulated.
 if [ -f fuzz/seed-corpus.tar.gz ]; then
     mkdir -p fuzz/corpus
     tar xzf fuzz/seed-corpus.tar.gz -C fuzz -k 2>/dev/null || true
@@ -148,10 +110,6 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 
-# Symbol names are left mangled on purpose: a demangled Rust name contains
-# spaces (`<T as Trait>::method`), and the awk below reads fixed columns, so
-# demangling before parsing turns every generic impl into a mis-parsed row.
-# `rustfilt` is applied afterwards, to the names only, when it is installed.
 demangle() {
     if command -v rustfilt >/dev/null 2>&1; then rustfilt; else cat; fi
 }
@@ -171,9 +129,6 @@ for t in $TARGETS; do
         continue
     fi
 
-    # cargo-fuzz has moved this path between releases, so find it rather than
-    # spelling it out and breaking on the next one. Newest wins, in case an
-    # older layout is still lying around from a previous version.
     bin=$(find fuzz/target -type f -name "$t" -path '*coverage*' \
         -exec ls -t {} + 2>/dev/null | head -1)
     prof="fuzz/coverage/$t/coverage.profdata"
@@ -192,10 +147,6 @@ for t in $TARGETS; do
             continue
         fi
 
-        # With -show-functions the columns are:
-        #   Name  Regions  MissedRegions  Cover  Lines  MissedLines  Cover ...
-        # so $2 and $3 are the region count and the miss count, and a row where
-        # they are equal is a function nothing ever entered.
         set -- $(awk '/^TOTAL/ { print $2, $3, $4; exit }' "$work/rep")
         regions=${1:-0}; missed=${2:-0}; pct=${3:-?}
         emit "$(printf '%-11s %-16s regions %5s of %-6s %7s' \

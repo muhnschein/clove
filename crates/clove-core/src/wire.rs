@@ -1,106 +1,49 @@
-//! `BitTorrent` peer wire protocol (BEP 3), extension protocol framing
-//! (BEP 10), and the fast extension (BEP 6, per Q3) — for the I2P dialect,
-//! which is byte-identical to clearnet BT above the stream (no ports ever
-//! appear in these messages; peers are I2P destinations at a lower layer).
-//!
-//! Two layers, kept separate so the parser is pure and fuzzable:
-//!
-//! - [`Message::parse`] / [`Message::encode_into`] work on bytes with no
-//!   I/O. `parse` is hostile-input hardened: message and block lengths are
-//!   bounded before anything is allocated.
-//! - [`read_frame`] / [`write_message`] add blocking framing over any
-//!   `Read`/`Write` (an `i2pnet` stream in production, the mock in tests).
-//!
-//! Peer-connection *semantics* — when a message is legal, what it does to
-//! choke/interest state — live in `peer`; this module only speaks the
-//! grammar.
-
 use std::io::{self, Read, Write};
 
-/// The BEP 3 handshake protocol string.
 pub const PROTOCOL: &[u8; 19] = b"BitTorrent protocol";
 
-/// Standard block size (16 KiB). Requests and piece blocks may not exceed
-/// it; i2psnark uses exactly this.
 pub const BLOCK_LEN: u32 = 16 * 1024;
 
-/// Hard cap on a single message body, guarding allocation against a hostile
-/// length prefix. Large enough for a bitfield of ~8 million pieces plus any
-/// block; the peer layer additionally rejects bitfields that disagree with
-/// the torrent's real piece count.
 pub const MAX_MESSAGE_LEN: u32 = 1024 * 1024;
 
-/// A contiguous block within a piece — the unit of `request`, `cancel`, and
-/// `reject`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BlockRequest {
-    /// Piece index.
     pub index: u32,
-    /// Byte offset of the block within the piece.
     pub begin: u32,
-    /// Block length in bytes.
     pub length: u32,
 }
 
-/// A decoded peer wire message.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Message {
-    /// Zero-length keep-alive.
     KeepAlive,
-    /// Sender will not serve the receiver (id 0).
     Choke,
-    /// Sender will serve the receiver (id 1).
     Unchoke,
-    /// Receiver has pieces the sender wants (id 2).
     Interested,
-    /// Receiver has nothing the sender wants (id 3).
     NotInterested,
-    /// Sender now has piece `index` (id 4).
     Have(u32),
-    /// Sender's complete piece set (id 5).
     Bitfield(Vec<u8>),
-    /// Please send this block (id 6).
     Request(BlockRequest),
-    /// A block of piece data (id 7).
     Piece {
-        /// Piece index.
         index: u32,
-        /// Offset within the piece.
         begin: u32,
-        /// The block bytes.
         block: Vec<u8>,
     },
-    /// Withdraw an earlier request (id 8).
     Cancel(BlockRequest),
-    /// BEP 6: sender has every piece (id 14).
     HaveAll,
-    /// BEP 6: sender has no pieces (id 15).
     HaveNone,
-    /// BEP 6: sender suggests the receiver download this piece (id 13).
     SuggestPiece(u32),
-    /// BEP 6: sender refuses a request it will not serve (id 16).
     RejectRequest(BlockRequest),
-    /// BEP 6: receiver may request this piece even while choked (id 17).
     AllowedFast(u32),
-    /// BEP 10 extended message (id 20): sub-id 0 is the extension
-    /// handshake, other ids are per-session negotiated. Semantics (PEX,
-    /// metadata) are handled in later phases; the codec only frames it.
     Extended {
-        /// Extended message sub-id (0 = handshake).
         id: u8,
-        /// Bencoded (handshake) or extension-defined payload.
         payload: Vec<u8>,
     },
 }
 
-/// Why a message could not be parsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The message id is not one clove speaks.
     UnknownId(u8),
-    /// A fixed-layout message had the wrong body length.
     BadLength,
-    /// A request/piece block length exceeds [`BLOCK_LEN`].
     BlockTooLarge,
 }
 
@@ -116,7 +59,6 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-// Message ids.
 const ID_CHOKE: u8 = 0;
 const ID_UNCHOKE: u8 = 1;
 const ID_INTERESTED: u8 = 2;
@@ -134,14 +76,6 @@ const ID_ALLOWED_FAST: u8 = 17;
 const ID_EXTENDED: u8 = 20;
 
 impl Message {
-    /// Parse a message from its body (everything after the 4-byte length
-    /// prefix). An empty body is a keep-alive.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::UnknownId`] for ids clove does not speak, [`Error::BadLength`]
-    /// for fixed-layout messages of the wrong size, and
-    /// [`Error::BlockTooLarge`] for a request or block over [`BLOCK_LEN`].
     pub fn parse(body: &[u8]) -> Result<Message, Error> {
         let Some((&id, rest)) = body.split_first() else {
             return Ok(Message::KeepAlive);
@@ -189,11 +123,9 @@ impl Message {
         }
     }
 
-    /// Append the full on-wire frame (4-byte big-endian length prefix and
-    /// body) to `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         let start = out.len();
-        out.extend_from_slice(&[0, 0, 0, 0]); // length placeholder
+        out.extend_from_slice(&[0, 0, 0, 0]);
         match self {
             Message::KeepAlive => {}
             Message::Choke => out.push(ID_CHOKE),
@@ -237,14 +169,10 @@ impl Message {
                 out.extend_from_slice(payload);
             }
         }
-        // Bodies we construct are far under u32::MAX (bitfields aside, all
-        // are tiny; a bitfield for any real torrent is well under 4 GiB).
-        // The saturating branch is unreachable but keeps us panic-free.
         let body_len = u32::try_from(out.len() - start - 4).unwrap_or(u32::MAX);
         out[start..start + 4].copy_from_slice(&body_len.to_be_bytes());
     }
 
-    /// The full on-wire frame as a fresh buffer.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -290,37 +218,27 @@ fn put_block(out: &mut Vec<u8>, id: u8, b: BlockRequest) {
     out.extend_from_slice(&b.length.to_be_bytes());
 }
 
-/// The BEP 3 handshake, including negotiated extension bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Handshake {
-    /// The torrent's info-hash.
     pub info_hash: [u8; 20],
-    /// The sender's 20-byte peer id.
     pub peer_id: [u8; 20],
-    /// Extension protocol bits the sender advertises.
     pub extensions: Extensions,
 }
 
-/// Extension bits carried in the handshake's reserved field.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Extensions {
-    /// BEP 10 extension protocol supported.
     pub extended: bool,
-    /// BEP 6 fast extension supported.
     pub fast: bool,
 }
 
-/// Full length of a handshake on the wire: 1 + 19 + 8 + 20 + 20.
 pub const HANDSHAKE_LEN: usize = 68;
 
 impl Handshake {
-    /// Serialize the 68-byte handshake.
     #[must_use]
     pub fn encode(&self) -> [u8; HANDSHAKE_LEN] {
         let mut out = [0u8; HANDSHAKE_LEN];
         out[0] = 19;
         out[1..20].copy_from_slice(PROTOCOL);
-        // Reserved bits: fast = reserved[7] & 0x04, extended = reserved[5] & 0x10.
         if self.extensions.fast {
             out[27] |= 0x04;
         }
@@ -332,12 +250,6 @@ impl Handshake {
         out
     }
 
-    /// Parse a 68-byte handshake.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HandshakeError::BadProtocol`] if the length byte or
-    /// protocol string is not the `BitTorrent` handshake.
     pub fn parse(buf: &[u8; HANDSHAKE_LEN]) -> Result<Handshake, HandshakeError> {
         if buf[0] != 19 || &buf[1..20] != PROTOCOL {
             return Err(HandshakeError::BadProtocol);
@@ -357,10 +269,8 @@ impl Handshake {
     }
 }
 
-/// Why a handshake was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandshakeError {
-    /// Length byte or protocol string was not the `BitTorrent` handshake.
     BadProtocol,
 }
 
@@ -372,38 +282,12 @@ impl std::fmt::Display for HandshakeError {
 
 impl std::error::Error for HandshakeError {}
 
-/// Read one message frame (blocking): the 4-byte length prefix followed by
-/// that many bytes, returned as the body (empty body = keep-alive). Use
-/// [`Message::parse`] on the result.
-///
-/// `max_len` bounds the declared length before allocation; pass the
-/// torrent's real ceiling (bitfield size or [`BLOCK_LEN`] plus header),
-/// never more than [`MAX_MESSAGE_LEN`].
-///
-/// # Errors
-///
-/// I/O errors from the reader, or [`io::ErrorKind::InvalidData`] if the
-/// declared length exceeds `max_len`.
 pub fn read_frame<R: Read>(reader: &mut R, max_len: u32) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     read_frame_into(reader, max_len, &mut body)?;
     Ok(body)
 }
 
-/// [`read_frame`] into a caller-owned buffer, which is resized to the frame's
-/// length and filled.
-///
-/// What a peer connection uses. [`read_frame`] allocates a buffer per message
-/// — 16 KiB per block, per peer, for a whole download — and a heap doing that
-/// across hundreds of threads keeps the pages rather than returning them. One
-/// buffer per connection has the same peak and no churn.
-///
-/// Still bounded by `max_len`, checked before the resize as [`read_frame`]
-/// does.
-///
-/// # Errors
-///
-/// As [`read_frame`].
 pub fn read_frame_into<R: Read>(
     reader: &mut R,
     max_len: u32,
@@ -423,11 +307,6 @@ pub fn read_frame_into<R: Read>(
     reader.read_exact(body)
 }
 
-/// Encode and write one message frame (blocking).
-///
-/// # Errors
-///
-/// I/O errors from the writer.
 pub fn write_message<W: Write>(writer: &mut W, msg: &Message) -> io::Result<()> {
     writer.write_all(&msg.encode())
 }
@@ -438,7 +317,6 @@ mod tests {
 
     fn roundtrip(msg: &Message) {
         let frame = msg.encode();
-        // First four bytes are the body length.
         let declared = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
         assert_eq!(
             declared as usize,
@@ -502,14 +380,12 @@ mod tests {
 
     #[test]
     fn rejects_oversized_blocks() {
-        // request with length = BLOCK_LEN + 1
         let mut body = vec![ID_REQUEST];
         body.extend_from_slice(&1u32.to_be_bytes());
         body.extend_from_slice(&0u32.to_be_bytes());
         body.extend_from_slice(&(BLOCK_LEN + 1).to_be_bytes());
         assert_eq!(Message::parse(&body), Err(Error::BlockTooLarge));
 
-        // piece with an oversized block
         let mut body = vec![ID_PIECE];
         body.extend_from_slice(&0u32.to_be_bytes());
         body.extend_from_slice(&0u32.to_be_bytes());
@@ -531,7 +407,6 @@ mod tests {
         assert_eq!(encoded.len(), HANDSHAKE_LEN);
         assert_eq!(Handshake::parse(&encoded).unwrap(), hs);
 
-        // No extensions.
         let plain = Handshake {
             extensions: Extensions::default(),
             ..hs
@@ -575,8 +450,6 @@ mod tests {
         );
     }
 
-    /// A long frame followed by a short one must leave nothing of the long one
-    /// behind: the failure mode is a message the peer never sent.
     #[test]
     fn a_reused_frame_buffer_carries_nothing_between_messages() {
         let mut buf = Vec::new();
@@ -609,7 +482,6 @@ mod tests {
             read_frame_into(&mut cursor, MAX_MESSAGE_LEN, &mut body).unwrap();
             assert_eq!(Message::parse(&body).unwrap(), want);
         }
-        // And the stream is exhausted, not merely re-reading the last buffer.
         assert!(read_frame_into(&mut cursor, MAX_MESSAGE_LEN, &mut body).is_err());
     }
 

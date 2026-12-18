@@ -4,8 +4,6 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
-# Not a workspace member (see the root Cargo.toml): libfuzzer-sys and a
-# nightly toolchain stay out of the shipped build entirely.
 [package.metadata]
 cargo-fuzz = true
 

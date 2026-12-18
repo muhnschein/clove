@@ -1,22 +1,16 @@
 name: Build
 
 on:
-  # `main` only: a bare `push:` beside `pull_request:` runs everything twice.
   push:
     branches:
       - main
   pull_request:
     types: [opened, synchronize, reopened]
 
-# Same rule as ci.yml: a pull request groups by branch, so a new push
-# supersedes the run in flight. Everything else falls through to `run_id`,
-# a group of one, never cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
-# The scan reads the tree and talks to SonarQube Cloud over SONAR_TOKEN.
-# It writes nothing back here.
 permissions:
   contents: read
 
@@ -25,34 +19,18 @@ jobs:
     name: SonarQube
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # `secrets` is not exposed to a pull request opened from a fork, so this
-    # job cannot authenticate there: it would fail every outside contribution
-    # with a red X only a maintainer could clear. Skip it instead — the push
-    # to `main` after the merge produces the analysis.
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          # A shallow clone costs the scanner its blame data, which is what
-          # attributes an issue to a commit and drives the new-code period.
           fetch-depth: 0
       - name: SonarQube Scan
-        uses: SonarSource/sonarqube-scan-action@7006c4492b2e0ee0f816d36501671557c97f5995 # v8.1.0
+        uses: SonarSource/sonarqube-scan-action@7006c4492b2e0ee0f816d36501671557c97f5995
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
-  # The scan itself passing says nothing about what it read. The scanner does
-  # not fail on a file it cannot parse — it logs one WARN and analyses
-  # nothing — and on the first run three of the ten shell scripts hit that,
-  # one of them at 1:1. Zero issues from a file nobody read looks exactly
-  # like zero issues from a clean file.
-  #
-  # So this reads the scan job's own log back and hands it to
-  # ci/check-scan-coverage.sh, which knows which failures are already
-  # understood and fails on anything else. The rationale, the baseline and
-  # the matcher's self-test all live in that script.
   scan-coverage:
     name: Scan coverage
     needs: sonarqube
@@ -60,10 +38,9 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      # Reading the scan job's log is the whole point of this job.
       actions: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Fail on files the scanner could not parse
         env:
           GH_TOKEN: ${{ github.token }}
@@ -77,8 +54,5 @@ jobs:
               echo "no SonarQube job in run $RUN_ID; nothing to check" >&2
               exit 1
           fi
-          # The per-job logs endpoint, not `gh run view --log`: this job runs
-          # inside the very run it is inspecting, and that command refuses
-          # while the run is in progress — which it always will be here.
           gh api "repos/$REPO/actions/jobs/$job/logs" > scan.log
           ./ci/check-scan-coverage.sh scan.log

@@ -1,17 +1,13 @@
 name: ci
 
 on:
-  # `main` only: a bare `push:` beside `pull_request:` runs everything twice.
   push:
     branches: [main]
   pull_request:
   schedule:
-    # Nightly deep fuzzing; everything else runs per push and pull request.
     - cron: '17 3 * * *'
   workflow_dispatch:
 
-# A pull request groups by branch, so a new push supersedes the run in flight.
-# Everything else falls through to `run_id`: a group of one, never cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
@@ -22,90 +18,32 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # A deadlock must fail the job in minutes, not burn the platform's
-    # six-hour ceiling. Tier-1 runs in well under a minute today.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # The pinned toolchain comes from rust-toolchain.toml; rustup installs
-      # it (with clippy + rustfmt) on the first cargo invocation. Do not
-      # `rustup update stable` here — that would defeat the pin.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - run: rustc --version
+      - run: make comment-lint
       - run: cargo fmt --all --check
-      # `--locked` on every command that resolves dependencies: CI must build
-      # the Cargo.lock that was reviewed, not one cargo quietly updated on the
-      # runner. It has to be on all of them, not just the build — clippy runs
-      # first, and a clippy that rewrote the lockfile would leave a later
-      # `cargo build --locked` asserting against the file clippy just wrote.
-      # The fuzz crate below is deliberately excluded: `fuzz/.gitignore` keeps
-      # its `Cargo.lock` out of the tree, so `--locked` there fails outright.
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      # The fuzz crate is outside the workspace, so nothing above compiles it
-      # and a changed signature in clove-core rots a target silently until the
-      # nightly job trips over it (this happened to `tracker`). Checking it
-      # takes seconds and needs no nightly toolchain — only running the fuzzer
-      # does.
       - run: cargo check --manifest-path fuzz/Cargo.toml
       - run: ./ci/check-net-deps.sh
-      # Same argument one asset over. The dictionaries are read only by the
-      # scheduled fuzz job, which passes `-dict=` for every target and dies
-      # before fuzzing anything if one file is missing or has a line libFuzzer
-      # cannot parse — so a typo in one costs a night and shows up as a red
-      # target that has nothing wrong with it. The self-test runs first,
-      # because a grammar check that has stopped matching prints ok forever.
       - run: ./ci/check-dicts.sh --self-test
       - run: ./ci/check-dicts.sh
-      # The scan-coverage gate in build.yml restates SonarQube's log wording,
-      # so its matcher rots exactly the way check-dicts' does — reword the
-      # WARN upstream and the gate goes green forever. The self-test is
-      # milliseconds and belongs here too, where a contributor who has never
-      # looked at build.yml still sees it break.
       - run: ./ci/check-scan-coverage.sh --self-test
-      # End-to-end: drive the real binaries as an operator does. Unit tests
-      # cannot see whole-process faults (the Phase-F registry deadlocks
-      # passed all of them).
       - run: cargo build --workspace --locked
       - run: ./ci/smoke.sh
-      # Crash and I/O-failure resilience: the temp-then-rename state promise
-      # is only worth what it is tested at (SCOPE §9). Runs unprivileged here,
-      # so the unwritable-directory case is exercised for real.
       - run: ./ci/chaos.sh
-      # The half of the daemon no router-free test could reach: session
-      # creation, the forwarded inbound listener, naming lookup, an announce and
-      # a peer, against a fake SAM bridge that answers. Every live run has
-      # broken somewhere in there.
-      #
-      # `--trace` also fails the job if the post-init seccomp allowlist refuses a
-      # syscall the daemon actually makes, which is what stops that list rotting
-      # as the daemon grows. Tolerant install: without strace the script skips
-      # the tracing half and still runs the rest, and a missing package is not a
-      # reason to fail the build.
       - run: sudo apt-get update && sudo apt-get install -y strace || true
       - run: ./ci/router.sh --trace
 
-  # Coverage-guided fuzzing needs nightly, so it runs on a schedule rather
-  # than blocking every push; the deterministic sweep in
-  # crates/clove-core/tests/hostile.rs covers parsers on each commit.
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    # Headroom over the largest budget, not a number to itself. The two
-    # largest are `tracker` and `extensions` at 900s, and the job pays for a
-    # nightly install, a `cargo install cargo-fuzz` and a sanitizer build
-    # before any of it, then `cmin` over the largest corpus in the set
-    # afterwards. Kept at 75 through a budget that went to 1500s and back:
-    # this is headroom, and trimming it buys nothing.
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        # Budgets are per-target because the targets are not alike, and they
-        # live in exactly one place: `budget_for` in ci/fuzz.sh, which the run
-        # step below asks. This list used to carry its own copy with a comment
-        # saying the two must agree — a rule somebody had to remember, on a
-        # file nobody edits often, where forgetting means this job silently
-        # running the wrong budgets for months.
         target:
           - wire
           - bencode
@@ -119,13 +57,8 @@ jobs:
           - dest
           - text
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # The committed seed corpus starts each run warm; this carries what the
-      # run *discovers* to the next one. Without it every scheduled run spends
-      # much of its budget rediscovering that input has to be bencode at all,
-      # which is the difference between fuzzing the parser and fuzzing the
-      # question of whether the input is a torrent.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
@@ -133,8 +66,6 @@ jobs:
             fuzz-corpus-${{ matrix.target }}-
       - run: rustup toolchain install nightly
       - run: cargo install cargo-fuzz --locked
-      # Committed seeds on top of whatever the cache restored: the cache can be
-      # evicted or cold, and a run that starts from nothing is a slower run.
       - run: tar xzf fuzz/seed-corpus.tar.gz -C fuzz -k || true
       - run: |
           secs=$(./ci/fuzz.sh --budget ${{ matrix.target }})
@@ -143,25 +74,16 @@ jobs:
           cargo +nightly fuzz run ${{ matrix.target }} -- \
             -dict=fuzz/dicts/${{ matrix.target }}.dict \
             -max_total_time="$secs" -max_len="$maxlen"
-      # Minimise before the cache is written, not after it is read. libFuzzer
-      # keeps an input for reaching a new execution-count bucket, not a new
-      # edge, so a cache that is only ever added to grows without the coverage
-      # growing with it — and a bloated corpus makes the *next* run slower and
-      # shallower, because startup replays all of it and mutation energy is
-      # split across all of it. Left alone this compounds every night.
       - if: success()
         run: cargo +nightly fuzz cmin ${{ matrix.target }}
-      # `fuzz/corpus/` is git-ignored and the cache expires, so without this a
-      # month of scheduled runs leaves nothing behind. The artifact is what
-      # somebody folds into the committed seed with `make fuzz-seed`.
       - if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fuzz-corpus-${{ matrix.target }}
           path: fuzz/corpus/${{ matrix.target }}
           retention-days: 30
       - if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts/
@@ -170,17 +92,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - run: sudo apt-get update && sudo apt-get install -y mandoc
-      # The manuals are the primary user documentation (SCOPE §9); keep them
-      # parsing and conventional so they cannot rot unnoticed.
       - run: make man-lint
-      # Same rule one level down: rustdoc links that point at renamed or
-      # newly-private items are a build failure, not a warning nobody reads.
       - run: make doc-lint
 
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb # v2.1.1
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb

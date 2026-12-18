@@ -1,6 +1,3 @@
-# JSON as the CLI reads it back from the daemon. The target asserts a round
-# trip, so the tokens that matter are the ones where encode and decode could
-# disagree: escapes, number edges, and nesting.
 "{"
 "}"
 "["
@@ -18,9 +15,6 @@
 "true"
 "false"
 
-# Number edges: the i64/u64 boundaries the Value enum distinguishes, float
-# overflow to infinity, and the syntactic forms a hand-rolled parser tends to
-# get wrong.
 "0"
 "-0"
 "-0.0"
@@ -41,8 +35,6 @@
 "1e+"
 "+1"
 
-# Escapes, including the surrogate pairs and the control characters that
-# encode must escape and decode must accept.
 "\\\""
 "\\\\"
 "\\/"
@@ -61,8 +53,6 @@
 "\\x"
 "\\u"
 
-# Raw control bytes and non-UTF-8, which a parser must reject rather than
-# round-trip.
 "\x00"
 "\x09"
 "\x1f"

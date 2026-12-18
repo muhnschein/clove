@@ -1,20 +1,3 @@
-//! In-memory implementation of the `i2pnet` traits: a process-local
-//! "network" where endpoints connect to each other over piped in-memory
-//! streams. This is the substrate for all
-//! engine tests and chaos tests — no router required.
-//!
-//! Fault injection mirrors what the real network does to us:
-//!
-//! - [`FaultHandle::kill_session`] — the router died or dropped the
-//!   session: pending and future accepts fail, this endpoint's streams
-//!   collapse, inbound dials are refused.
-//! - [`FaultHandle::set_black_hole`] — lease set unreachable: dials to
-//!   this endpoint consume their full timeout and fail.
-//! - [`MockStream::set_read_stalled`] — tunnel stall / slow-loris peer:
-//!   reads block despite buffered data until unstalled or killed.
-//! - Bounded per-direction buffers (see [`MockNet::with_capacity`]):
-//!   writes exert real backpressure, as they do over a saturated tunnel.
-
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -24,16 +7,10 @@ use std::time::{Duration, Instant};
 
 use crate::{DestHash, I2pDialer, I2pListener, I2pNamingLookup, I2pStream};
 
-/// Default per-direction stream buffer (bytes). Small enough that tests
-/// exercise backpressure without moving megabytes.
 pub const DEFAULT_CAPACITY: usize = 256 * 1024;
 
-/// Pending inbound connections an endpoint can queue before dials to it
-/// are refused, like a listen backlog.
 const ACCEPT_BACKLOG: usize = 16;
 
-/// Mutex helper: a poisoned lock means a panicking test thread, and the
-/// state itself (plain flags and byte buffers) is never left mid-update.
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -42,7 +19,6 @@ fn wait<'a, T>(cond: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
     cond.wait(guard).unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A process-local I2P network. Cheap to clone; clones share the network.
 #[derive(Clone, Default)]
 pub struct MockNet {
     inner: Arc<NetInner>,
@@ -64,8 +40,6 @@ struct Registration {
 #[derive(Default)]
 struct EndpointShared {
     flags: Mutex<Flags>,
-    /// Pipes of every stream this endpoint is party to, closed on session
-    /// kill. Weak: a dropped stream cleans itself up.
     pipes: Mutex<Vec<Weak<Pipe>>>,
 }
 
@@ -76,14 +50,11 @@ struct Flags {
 }
 
 impl MockNet {
-    /// A fresh, empty network with [`DEFAULT_CAPACITY`] stream buffers.
     #[must_use]
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_CAPACITY)
     }
 
-    /// A fresh network whose stream buffers hold `capacity` bytes per
-    /// direction — small values make backpressure tests immediate.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         let net = MockNet {
@@ -93,7 +64,6 @@ impl MockNet {
         net
     }
 
-    /// Join the network as a new destination.
     #[must_use]
     pub fn endpoint(&self) -> Endpoint {
         let dest = {
@@ -120,18 +90,11 @@ impl MockNet {
         }
     }
 
-    /// Publish an I2P name for [`I2pNamingLookup`] resolution.
     pub fn register_name(&self, name: &str, dest: DestHash) {
         locked(&self.inner.names).insert(name.to_owned(), dest);
     }
 }
 
-/// One session on the [`MockNet`]: implements [`I2pDialer`],
-/// [`I2pListener`], and [`I2pNamingLookup`].
-///
-/// Holds the accept queue, so it is `Send` but not `Sync` — the same shape
-/// the engine must live with on the real SAM implementation. Fault
-/// injection from other threads goes through [`Endpoint::fault_handle`].
 pub struct Endpoint {
     net: Arc<NetInner>,
     dest: DestHash,
@@ -139,7 +102,6 @@ pub struct Endpoint {
     shared: Arc<EndpointShared>,
 }
 
-/// Clonable, thread-safe handle for injecting faults into an [`Endpoint`].
 #[derive(Clone)]
 pub struct FaultHandle {
     net: Arc<NetInner>,
@@ -148,29 +110,17 @@ pub struct FaultHandle {
 }
 
 impl Endpoint {
-    /// This endpoint's destination hash.
     #[must_use]
     pub fn dest(&self) -> DestHash {
         self.dest
     }
 
-    /// Block for the next inbound stream.
-    ///
-    /// The mock's own convenience shape — one outcome, no "this connection was
-    /// unusable" case, because nothing in an in-memory network can produce one.
-    /// [`I2pListener::accept`] wraps it. Inherent, so it takes precedence at a
-    /// call site: tests read straightforwardly, the engine still goes through
-    /// the trait.
-    ///
-    /// # Errors
-    /// The session was killed or the endpoint is gone.
     pub fn accept(&self) -> io::Result<(MockStream, DestHash)> {
         self.incoming
             .recv()
             .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "mock: session lost"))
     }
 
-    /// A handle for injecting faults from other threads.
     #[must_use]
     pub fn fault_handle(&self) -> FaultHandle {
         FaultHandle {
@@ -182,13 +132,8 @@ impl Endpoint {
 }
 
 impl FaultHandle {
-    /// The router dropped this session: unblocks pending `accept` with an
-    /// error, refuses future inbound dials, errors outbound dials, and
-    /// collapses every stream the endpoint is party to.
     pub fn kill_session(&self) {
         locked(&self.shared.flags).dead = true;
-        // Removing the registration drops the accept queue's sender,
-        // waking a blocked accept with "session lost".
         locked(&self.net.endpoints).remove(&self.dest);
         for pipe in locked(&self.shared.pipes).drain(..) {
             if let Some(pipe) = pipe.upgrade() {
@@ -197,18 +142,11 @@ impl FaultHandle {
         }
     }
 
-    /// Make dials to this endpoint consume their full timeout and fail,
-    /// as an unreachable lease set does. Accepted/existing streams are
-    /// unaffected.
     pub fn set_black_hole(&self, on: bool) {
         locked(&self.shared.flags).black_hole = on;
     }
 }
 
-/// A clonable, thread-safe outbound-dial handle for an [`Endpoint`] — the
-/// mock's analogue of sharing the real `SamSession` between the swarm's dial
-/// path and other threads while the endpoint itself (the accept queue) stays
-/// with its acceptor.
 #[derive(Clone)]
 pub struct MockDialer {
     net: Arc<NetInner>,
@@ -217,7 +155,6 @@ pub struct MockDialer {
 }
 
 impl Endpoint {
-    /// A dial handle sharing this endpoint's identity and session fate.
     #[must_use]
     pub fn dialer(&self) -> MockDialer {
         MockDialer {
@@ -228,7 +165,6 @@ impl Endpoint {
     }
 }
 
-/// Dial `peer` on behalf of the endpoint identified by `dest`/`shared`.
 fn dial_from(
     net: &Arc<NetInner>,
     dest: DestHash,
@@ -331,20 +267,10 @@ impl I2pNamingLookup for Endpoint {
     }
 }
 
-/// One in-memory stream endpoint. Cloned handles (via
-/// [`MockStream::try_clone`] or [`I2pStream::split`]) share the stream; the
-/// last drop closes it.
 pub struct MockStream {
     read: Arc<Pipe>,
     write: Arc<Pipe>,
     closer: Arc<Closer>,
-    /// How long this endpoint's reads and writes may block, in milliseconds;
-    /// zero means block indefinitely.
-    ///
-    /// Per *endpoint*, not per direction: a socket's receive timeout is a local
-    /// option, and one that leaked across the connection would give the peer a
-    /// write timeout it never asked for. Shared between handles onto the same
-    /// endpoint, as the option is shared by duplicated descriptors.
     timeout_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -373,21 +299,10 @@ impl MockStream {
         (a, b)
     }
 
-    /// Fault injection: while stalled, reads on this handle's inbound
-    /// direction block even when data is buffered — a stalled tunnel or a
-    /// slow-loris peer. Unstalling (or session kill) releases them.
     pub fn set_read_stalled(&self, on: bool) {
         self.read.set_stalled(on);
     }
 
-    /// Bound how long reads and writes on this stream may block, as a real
-    /// socket's `SO_RCVTIMEO`/`SO_SNDTIMEO` would; `None` restores blocking.
-    /// A timed-out read or write returns [`io::ErrorKind::WouldBlock`].
-    ///
-    /// Worth setting in any test that waits for a message it expects: without
-    /// it, a message the engine *fails* to send is a test that hangs rather
-    /// than one that fails, and a hang looks the same as slow progress. Applies
-    /// to every handle on this side of the stream, again like a socket.
     pub fn set_timeouts(&self, timeout: Option<Duration>) {
         let ms = timeout.map_or(0, |t| {
             u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1)
@@ -396,7 +311,6 @@ impl MockStream {
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// This endpoint's current blocking bound.
     fn timeout(&self) -> Option<Duration> {
         match self.timeout_ms.load(std::sync::atomic::Ordering::Relaxed) {
             0 => None,
@@ -404,8 +318,6 @@ impl MockStream {
         }
     }
 
-    /// Another handle to the same stream. Infallible for the mock; used by
-    /// its own tests and to build the [`I2pStream::split`] halves.
     #[must_use]
     pub fn try_clone(&self) -> MockStream {
         MockStream {
@@ -434,8 +346,6 @@ impl Write for MockStream {
 }
 
 impl crate::I2pClose for MockStream {
-    /// Both directions, like a socket shutdown: the `Closer` only fires when
-    /// every handle on this side drops, and the reader thread is holding one.
     fn close(&self) {
         self.read.close();
         self.write.close();
@@ -462,7 +372,6 @@ impl I2pStream for MockStream {
     }
 }
 
-/// Closes both directions when the last handle of one side drops.
 struct Closer(Arc<Pipe>, Arc<Pipe>);
 
 impl Drop for Closer {
@@ -472,14 +381,10 @@ impl Drop for Closer {
     }
 }
 
-/// The error a bounded read or write gives up with, matching what a socket
-/// with `SO_RCVTIMEO` set does.
 fn timed_out(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, format!("mock: {what} timed out"))
 }
 
-/// One direction of a stream: a bounded byte queue with blocking
-/// semantics on both ends.
 struct Pipe {
     state: Mutex<PipeState>,
     readable: Condvar,
@@ -518,9 +423,6 @@ impl Pipe {
         self.readable.notify_all();
     }
 
-    /// Blocking read: buffered data first (even after close), zero at
-    /// EOF, and nothing at all while stalled. Bounded by the direction's
-    /// timeout if one is set, which surfaces as `WouldBlock`.
     fn read(&self, out: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
@@ -555,15 +457,12 @@ impl Pipe {
         }
         let n = out.len().min(state.buf.len());
         for slot in out.iter_mut().take(n) {
-            // The queue holds >= n bytes; guarded by the length check.
             *slot = state.buf.pop_front().unwrap_or_default();
         }
         self.writable.notify_all();
         Ok(n)
     }
 
-    /// Blocking write: waits for room (backpressure), fails on a closed
-    /// pipe as a broken connection.
     fn write(&self, data: &[u8], timeout: Option<Duration>) -> io::Result<usize> {
         if data.is_empty() {
             return Ok(0);
@@ -654,7 +553,6 @@ mod tests {
         theirs.write_all(b"bye").unwrap();
         drop(theirs);
 
-        // Buffered data still arrives, then clean EOF.
         assert_eq!(read_exact_string(&mut ours, 3), "bye");
         let mut buf = [0u8; 8];
         assert_eq!(ours.read(&mut buf).unwrap(), 0);
@@ -706,7 +604,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let acceptor = thread::spawn(move || {
             let (pair, _) = bob.accept().unwrap();
-            drop(pair); // keep the first, then block on the next accept
+            drop(pair);
             tx.send(()).unwrap();
             bob.accept().map(|_| ())
         });
@@ -714,15 +612,12 @@ mod tests {
 
         bob_faults.kill_session();
 
-        // Blocked accept wakes with "session lost"...
         let err = acceptor.join().unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
-        // ...dials to the dead endpoint are refused...
         assert_eq!(
             alice.dial(bob_faults.dest, LONG).unwrap_err().kind(),
             io::ErrorKind::ConnectionRefused
         );
-        // ...and the established stream collapsed from alice's side too.
         let mut buf = [0u8; 4];
         assert_eq!(stream.read(&mut buf).unwrap(), 0);
         assert_eq!(
@@ -768,7 +663,6 @@ mod tests {
             got
         });
 
-        // Data is buffered, but the stalled read must not see it.
         assert_eq!(rx.recv_timeout(TICK), Err(mpsc::RecvTimeoutError::Timeout));
         ours.set_read_stalled(false);
         rx.recv_timeout(LONG).unwrap();
@@ -791,7 +685,6 @@ mod tests {
         theirs.write_all(b"cd").unwrap();
         assert_eq!(read_exact_string(&mut reader, 2), "cd");
 
-        // One handle dropped: the stream survives via the other.
         drop(writer);
         theirs.write_all(b"ef").unwrap();
         assert_eq!(read_exact_string(&mut reader, 2), "ef");
@@ -829,25 +722,17 @@ mod tests {
         let mut ours = alice.dial(bob.dest(), LONG).unwrap();
         let (mut theirs, _) = bob.accept().unwrap();
 
-        // Nothing sent: an unbounded read would block here for ever, which in a
-        // test is a hang rather than a failure.
         ours.set_timeouts(Some(TICK));
         let mut buf = [0u8; 4];
         let err = ours.read(&mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 
-        // Data that does arrive is still read, and clearing the timeout puts
-        // the blocking behaviour back.
         theirs.write_all(b"ping").unwrap();
         assert_eq!(read_exact_string(&mut ours, 4), "ping");
         ours.set_timeouts(None);
         theirs.write_all(b"pong").unwrap();
         assert_eq!(read_exact_string(&mut ours, 4), "pong");
 
-        // The timeout is this endpoint's alone. A receive timeout that leaked
-        // into the peer's writes would hand it a failure it never asked for —
-        // and would quietly make "the engine dropped a silent peer" pass for
-        // the wrong reason in any test that bounded its own reads.
         let net = MockNet::new();
         let alice = net.endpoint();
         let bob = net.endpoint();
@@ -868,7 +753,6 @@ mod tests {
         drop(ours);
         let _ = waited.join();
 
-        // A write to a full pipe is bounded the same way.
         let net = MockNet::with_capacity(4);
         let alice = net.endpoint();
         let bob = net.endpoint();

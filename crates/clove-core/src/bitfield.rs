@@ -1,12 +1,3 @@
-//! A piece bitfield: MSB-first bits, BEP 3 convention.
-//!
-//! Shared by the wire codec (the `bitfield` message), the picker
-//! (availability and our own progress), and resume (on-disk `have`/
-//! `verified`). Trailing bits of the final byte are spare and must stay
-//! zero — a peer setting them is a protocol violation the wire layer
-//! rejects.
-
-/// A fixed-length bit set over piece indices `0..len`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Bitfield {
     bits: Vec<u8>,
@@ -14,7 +5,6 @@ pub struct Bitfield {
 }
 
 impl Bitfield {
-    /// A bitfield of `len` pieces, all absent.
     #[must_use]
     pub fn empty(len: u32) -> Self {
         Bitfield {
@@ -23,7 +13,6 @@ impl Bitfield {
         }
     }
 
-    /// A bitfield of `len` pieces, all present.
     #[must_use]
     pub fn full(len: u32) -> Self {
         let mut bf = Bitfield {
@@ -34,12 +23,6 @@ impl Bitfield {
         bf
     }
 
-    /// Wrap raw bytes as a bitfield of `len` pieces.
-    ///
-    /// # Errors
-    ///
-    /// The byte length must match `len` exactly, and spare trailing bits
-    /// must be zero; either violation returns `Err`.
     pub fn from_bytes(bytes: &[u8], len: u32) -> Result<Self, BadBitfield> {
         if bytes.len() != byte_len(len) {
             return Err(BadBitfield::WrongLength);
@@ -57,25 +40,21 @@ impl Bitfield {
         })
     }
 
-    /// The raw MSB-first bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bits
     }
 
-    /// Number of pieces this bitfield spans.
     #[must_use]
     pub fn len(&self) -> u32 {
         self.len
     }
 
-    /// Whether the bitfield spans zero pieces.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Whether piece `index` is present. Out-of-range indices are absent.
     #[must_use]
     pub fn has(&self, index: u32) -> bool {
         if index >= self.len {
@@ -86,7 +65,6 @@ impl Bitfield {
         self.bits[byte] & (1 << bit) != 0
     }
 
-    /// Mark piece `index` present. Out-of-range indices are ignored.
     pub fn set(&mut self, index: u32) {
         if index >= self.len {
             return;
@@ -96,7 +74,6 @@ impl Bitfield {
         self.bits[byte] |= 1 << bit;
     }
 
-    /// Mark piece `index` absent. Out-of-range indices are ignored.
     pub fn clear(&mut self, index: u32) {
         if index >= self.len {
             return;
@@ -106,19 +83,16 @@ impl Bitfield {
         self.bits[byte] &= !(1 << bit);
     }
 
-    /// How many pieces are present.
     #[must_use]
     pub fn count(&self) -> u32 {
         self.bits.iter().map(|b| b.count_ones()).sum()
     }
 
-    /// Whether every piece is present.
     #[must_use]
     pub fn is_full(&self) -> bool {
         self.count() == self.len
     }
 
-    /// Iterate the indices of present pieces, ascending.
     pub fn iter_present(&self) -> impl Iterator<Item = u32> + '_ {
         (0..self.len).filter(|&i| self.has(i))
     }
@@ -139,16 +113,12 @@ impl std::fmt::Debug for Bitfield {
     }
 }
 
-/// Why raw bytes were rejected as a bitfield.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadBitfield {
-    /// Byte length disagrees with the piece count.
     WrongLength,
-    /// Trailing spare bits were set.
     SpareBitsSet,
 }
 
-/// Bytes needed to hold `len` bits.
 #[must_use]
 pub fn byte_len(len: u32) -> usize {
     len.div_ceil(8) as usize
@@ -168,7 +138,7 @@ mod tests {
         bf.set(9);
         assert!(bf.has(0) && bf.has(7) && bf.has(9));
         assert!(!bf.has(1) && !bf.has(8));
-        assert!(!bf.has(10)); // out of range
+        assert!(!bf.has(10));
         assert_eq!(bf.count(), 3);
         assert_eq!(bf.iter_present().collect::<Vec<_>>(), vec![0, 7, 9]);
     }
@@ -180,12 +150,10 @@ mod tests {
         assert!(!bf.has(7));
         assert!(bf.has(6) && bf.has(8));
         assert_eq!(bf.count(), 9);
-        // Idempotent, and out-of-range is ignored rather than panicking.
         bf.clear(7);
         bf.clear(10);
         bf.clear(u32::MAX);
         assert_eq!(bf.count(), 9);
-        // Spare bits stay zero: clearing must not disturb the final byte.
         assert_eq!(bf.as_bytes()[1] & 0x3F, 0);
     }
 
@@ -194,7 +162,6 @@ mod tests {
         let bf = Bitfield::full(10);
         assert!(bf.is_full());
         assert_eq!(bf.count(), 10);
-        // 10 pieces -> 2 bytes, 6 spare bits must be zero.
         assert_eq!(bf.as_bytes(), &[0xFF, 0b1100_0000]);
     }
 
@@ -222,7 +189,7 @@ mod tests {
     fn zero_length() {
         let bf = Bitfield::empty(0);
         assert!(bf.is_empty());
-        assert!(bf.is_full()); // vacuously
+        assert!(bf.is_full());
         assert_eq!(bf.as_bytes(), &[] as &[u8]);
     }
 }

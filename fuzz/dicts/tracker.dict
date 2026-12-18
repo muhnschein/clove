@@ -1,5 +1,3 @@
-# Announce responses. parse_response takes bencode directly — the HTTP framing
-# around it belongs to the `http` target, not this one.
 "d"
 "e"
 "l"
@@ -9,15 +7,10 @@
 "14:failure reason"
 "2:ip"
 
-# A response skeleton: interval is the field whose hostile values this target
-# asserts against (a tracker must not be able to push us inside the local
-# announce floor), so make it cheap to reach.
 "d8:intervali0ee"
 "d8:intervali1800ee"
 "8:intervali"
 
-# Interval values worth reaching: zero, negative, the signed/unsigned edges,
-# and past them.
 "i0e"
 "i-1e"
 "i1e"
@@ -27,9 +20,6 @@
 "i18446744073709551615e"
 "i18446744073709551616e"
 
-# Peers arrive either as a list of dicts keyed by "ip" or as a compact string
-# of concatenated 32-byte I2P destination hashes — the length check on the
-# latter (a multiple of 32) is worth hitting from both sides.
 "5:peersl"
 "5:peers0:"
 "5:peers32:"
@@ -41,8 +31,6 @@
 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 ".i2p"
 
-# An interval past the announce ceiling, and the tracker's own floor, which
-# the scheduler now honours.
 "i4000000000e"
 "12:min interval"
 "d8:intervali4000000000ee"
