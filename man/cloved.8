@@ -249,6 +249,14 @@ refuses to start rather than run without the torrents it holds.
 Downloaded files.
 .It Pa $XDG_RUNTIME_DIR/clove.sock
 Default control socket.
+.It Pa /etc/clove/clove.conf
+Configuration read by the system unit, written by a system-wide
+.Nm make Cm install
+unless it already exists.
+It puts the data directory in
+.Pa /var/lib/clove
+and the control socket at
+.Pa /run/clove/clove.sock .
 .El
 .Sh EXAMPLES
 Check the configuration, then run:

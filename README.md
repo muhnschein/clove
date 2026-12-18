@@ -78,6 +78,11 @@ $ make install PREFIX="$HOME/.local"
 $ sudo make install PREFIX=/usr/local
 ```
 
+A system-wide install also writes `/etc/clove/clove.conf` for the system unit,
+with state in `/var/lib/clove` and the control socket at
+`/run/clove/clove.sock`. A reinstall keeps an existing file. Set `SYSCONFDIR`
+to put it somewhere other than `/etc`.
+
 ## Documentation
 
 The man pages are the primary user documentation:
