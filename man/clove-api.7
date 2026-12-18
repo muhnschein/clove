@@ -216,6 +216,12 @@ Remove a torrent.
 With
 .Sy data=1
 its downloaded files are deleted too.
+If one of them cannot be deleted, the request answers
+.Sy 500
+naming the file, and the torrent stays listed, paused and with its progress
+cleared, so the same request can be repeated once the cause is fixed.
+That state is saved before the first file is deleted; if it cannot be saved,
+nothing is deleted.
 A torrent whose data is being verified answers
 .Sy 400
 until the pass finishes: the hashing runs outside the daemon's lock and

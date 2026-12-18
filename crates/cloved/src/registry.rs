@@ -1031,24 +1031,59 @@ where
             return Err(RemoveError::Scanning);
         }
         self.stop_live(info_hash);
+        let outcome = self.remove_stopped(info_hash, delete_data);
+        self.reconcile();
+        outcome
+    }
+
+    fn remove_stopped(
+        &mut self,
+        info_hash: &[u8; 20],
+        delete_data: bool,
+    ) -> Result<(), RemoveError> {
+        if delete_data {
+            self.hold_for_retry(info_hash)?;
+        }
         let hosted = self.torrents.get(info_hash).ok_or(RemoveError::NotFound)?;
+        self.remove_files(info_hash, &hosted.meta, delete_data)?;
+        self.torrents.remove(info_hash);
+        Ok(())
+    }
+
+    fn remove_files(
+        &self,
+        info_hash: &[u8; 20],
+        meta: &MetaInfo,
+        delete_data: bool,
+    ) -> Result<(), RemoveError> {
+        if delete_data {
+            delete_downloads(&self.downloads_dir, meta).map_err(RemoveError::Io)?;
+        }
         let hex = hex(info_hash);
         remove_file_ok(&self.state_dir.join(format!("{hex}.torrent")))?;
-        remove_file_ok(&self.state_dir.join(format!("{hex}.resume")))?;
-        if delete_data {
-            for file in &hosted.meta.files {
-                if let Err(e) = clove_core::storage::remove_beneath(&self.downloads_dir, &file.path)
-                {
-                    eprintln!(
-                        "cloved: not deleting {}: {e}",
-                        clove_core::text::scrub(&file.path.join("/"))
-                    );
-                }
-            }
-            let _ = fs::remove_dir(self.downloads_dir.join(&hosted.meta.name));
-        }
-        self.torrents.remove(info_hash);
-        self.reconcile();
+        remove_file_ok(&self.state_dir.join(format!("{hex}.resume")))
+    }
+
+    fn hold_for_retry(&mut self, info_hash: &[u8; 20]) -> Result<(), RemoveError> {
+        let hosted = self
+            .torrents
+            .get_mut(info_hash)
+            .ok_or(RemoveError::NotFound)?;
+        let empty = Bitfield::empty(hosted.have.len());
+        let mut resume = hosted.resume(*info_hash);
+        resume.have = empty.as_bytes().to_vec();
+        resume.verified = resume.have.clone();
+        resume.paused = true;
+        resume.pause_reason = Why::Operator.code();
+        write_resume_file(&self.state_dir, info_hash, &resume).map_err(|e| {
+            RemoveError::Io(io::Error::new(
+                e.kind(),
+                format!("saving the paused state before deleting data: {e}"),
+            ))
+        })?;
+        hosted.wanted = Wanted::Paused(Why::Operator);
+        hosted.verified = empty.clone();
+        hosted.have = empty;
         Ok(())
     }
 
@@ -1390,6 +1425,23 @@ impl Hosted {
         }
         Value::Object(fields)
     }
+}
+
+fn delete_downloads(downloads_dir: &Path, meta: &MetaInfo) -> io::Result<()> {
+    let mut first_failure = None;
+    for file in &meta.files {
+        if let Err(e) = clove_core::storage::remove_beneath(downloads_dir, &file.path) {
+            let name = clove_core::text::scrub(&file.path.join("/"));
+            eprintln!("cloved: not deleting {name}: {e}");
+            first_failure
+                .get_or_insert_with(|| io::Error::new(e.kind(), format!("deleting {name}: {e}")));
+        }
+    }
+    if let Some(e) = first_failure {
+        return Err(e);
+    }
+    let _ = fs::remove_dir(downloads_dir.join(&meta.name));
+    Ok(())
 }
 
 type StateFiles = (Vec<PathBuf>, Vec<PathBuf>);
@@ -2625,6 +2677,126 @@ mod tests {
         registry.remove(&info_hash, false).expect("remove");
         assert!(registry.pending_hashes().is_empty());
         assert!(!state.join(format!("{}.magnet", hex(&info_hash))).exists());
+    }
+
+    fn state_and_have(registry: &mut Registry<MockDialer>, info_hash: &[u8; 20]) -> (String, u64) {
+        let detail = registry.detail(info_hash).expect("still hosted");
+        (
+            detail
+                .get("state")
+                .and_then(Value::as_str)
+                .expect("a state")
+                .to_owned(),
+            detail.get("have").and_then(Value::as_u64).expect("a count"),
+        )
+    }
+
+    fn hosted_with_data(data: &TempDir, name: &str) -> (Registry<MockDialer>, [u8; 20]) {
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (content, bytes) = fixture(name);
+        fs::write(data.0.join("downloads").join(name), &content).unwrap();
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        assert_eq!(state_and_have(&mut registry, &info_hash).1, 4);
+        (registry, info_hash)
+    }
+
+    #[test]
+    fn data_that_cannot_be_deleted_fails_the_removal_and_keeps_the_torrent_paused() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipping: running as root, directory permissions are not enforced");
+            return;
+        }
+        let data = TempDir::new("remove-data-denied");
+        let (mut registry, info_hash) = hosted_with_data(&data, "undeletable");
+        let downloads = data.0.join("downloads");
+        fs::set_permissions(&downloads, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let outcome = registry.remove(&info_hash, true);
+        fs::set_permissions(&downloads, fs::Permissions::from_mode(0o700)).unwrap();
+        let Err(RemoveError::Io(e)) = outcome else {
+            panic!("removal reported {outcome:?}");
+        };
+        assert!(e.to_string().contains("undeletable"), "{e}");
+        assert!(downloads.join("undeletable").is_file());
+        assert!(
+            data.0
+                .join(format!("state/{}.torrent", hex(&info_hash)))
+                .is_file(),
+            "the file list needed for a retry was deleted"
+        );
+        assert_eq!(
+            state_and_have(&mut registry, &info_hash),
+            ("paused".to_owned(), 0)
+        );
+        let mut restarted = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(
+            state_and_have(&mut restarted, &info_hash),
+            ("paused".to_owned(), 0),
+            "the hold did not survive a restart"
+        );
+
+        registry
+            .set_paused(&info_hash, true)
+            .expect("rewrite the resume file from memory");
+        drop(registry);
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(
+            state_and_have(&mut registry, &info_hash),
+            ("paused".to_owned(), 0),
+            "a later save brought back pieces whose files were deleted"
+        );
+        registry.remove(&info_hash, true).expect("retry");
+        assert_eq!(registry.count(), 0);
+        assert!(!downloads.join("undeletable").exists());
+    }
+
+    #[test]
+    fn a_data_removal_that_cannot_save_its_pause_deletes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipping: running as root, directory permissions are not enforced");
+            return;
+        }
+        let net = MockNet::new();
+        let data = TempDir::new("remove-state-denied");
+        let (mut registry, info_hash) = hosted_with_data(&data, "kept-whole");
+        let ep = net.endpoint();
+        registry.attach_network(
+            ep.dialer(),
+            InboundDemux::new(8),
+            *b"-CV0001-keptkeptkept",
+            quick_swarm(),
+            "kept-b64".to_owned(),
+        );
+        assert_eq!(state_and_have(&mut registry, &info_hash).0, "seeding");
+        let state = data.0.join("state");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let outcome = registry.remove(&info_hash, true);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let Err(RemoveError::Io(e)) = outcome else {
+            panic!("removal reported {outcome:?}");
+        };
+        assert!(e.to_string().contains("paused state"), "{e}");
+        assert!(data.0.join("downloads/kept-whole").is_file());
+        assert_eq!(
+            state_and_have(&mut registry, &info_hash),
+            ("seeding".to_owned(), 4),
+            "a refused removal left the torrent offline"
+        );
+        drop(registry);
+
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(
+            state_and_have(&mut registry, &info_hash),
+            ("complete".to_owned(), 4),
+            "a restart disagrees with the data left on disk"
+        );
+        registry.remove(&info_hash, true).expect("retry");
+        assert_eq!(registry.count(), 0);
+        assert!(!data.0.join("downloads/kept-whole").exists());
+        assert!(!state.join(format!("{}.torrent", hex(&info_hash))).exists());
     }
 
     #[test]
