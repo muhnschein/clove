@@ -192,6 +192,7 @@ struct Hosted {
     seed_ratio_milli: u64,
     idle_since: Option<Instant>,
     scanning: bool,
+    unsaved_stop: bool,
     live: Option<Live>,
 }
 
@@ -228,6 +229,18 @@ impl Hosted {
             .down_rate
             .mul_add(RATE_SMOOTHING, down * (1.0 - RATE_SMOOTHING));
         self.rate_mark = Some((now, self.uploaded, self.downloaded));
+    }
+
+    fn checkpoint(&mut self, state_dir: &Path, info_hash: &[u8; 20]) -> io::Result<()> {
+        write_resume_file(state_dir, info_hash, &self.resume(*info_hash))?;
+        self.unsaved_stop = false;
+        Ok(())
+    }
+
+    fn checkpoint_logged(&mut self, state_dir: &Path, info_hash: &[u8; 20]) {
+        if let Err(e) = self.checkpoint(state_dir, info_hash) {
+            eprintln!("cloved: persisting {}: {e}", hex(info_hash));
+        }
     }
 
     fn confirm_durable(&mut self, durable: &Bitfield) {
@@ -455,11 +468,8 @@ where
             hosted.idle_since = None;
             eprintln!("cloved: {}: {}", hex(&info_hash), why.describe());
             self.stop_live(&info_hash);
-            if let Some(hosted) = self.torrents.get(&info_hash) {
-                let resume = hosted.resume(info_hash);
-                if let Err(e) = write_resume_file(&self.state_dir, &info_hash, &resume) {
-                    eprintln!("cloved: persisting {}: {e}", hex(&info_hash));
-                }
+            if let Some(hosted) = self.torrents.get_mut(&info_hash) {
+                hosted.checkpoint_logged(&self.state_dir, &info_hash);
             }
         }
     }
@@ -579,6 +589,7 @@ where
         let (up, down) = live.torrent.stats();
         hosted.uploaded = live.stats_base.0.saturating_add(up);
         hosted.downloaded = live.stats_base.1.saturating_add(down);
+        hosted.unsaved_stop = true;
         live.swarm.request_stop();
         if let Some(announcer) = &live.announcer {
             announcer.request_stop();
@@ -643,18 +654,15 @@ where
 
     fn write_checkpoints(&mut self) {
         for (info_hash, hosted) in &mut self.torrents {
-            let Some(live) = &hosted.live else {
+            if let Some(live) = &hosted.live {
+                match live.torrent.sync_storage() {
+                    Ok(durable) => hosted.confirm_durable(&durable),
+                    Err(e) => eprintln!("cloved: syncing {}: {e}", hex(info_hash)),
+                }
+            } else if !hosted.unsaved_stop {
                 continue;
-            };
-            match live.torrent.sync_storage() {
-                Ok(durable) => hosted.confirm_durable(&durable),
-                Err(e) => eprintln!("cloved: syncing {}: {e}", hex(info_hash)),
             }
-            if let Err(e) =
-                write_resume_file(&self.state_dir, info_hash, &hosted.resume(*info_hash))
-            {
-                eprintln!("cloved: persisting {}: {e}", hex(info_hash));
-            }
+            hosted.checkpoint_logged(&self.state_dir, info_hash);
         }
     }
 
@@ -727,6 +735,7 @@ where
             seed_ratio_milli: 0,
             idle_since: None,
             scanning: true,
+            unsaved_stop: false,
             live: None,
         };
         let hex = hex(&info_hash);
@@ -893,12 +902,11 @@ where
             return Err(ActionError::Io(e));
         }
         self.reconcile();
-        if let Some(hosted) = self.torrents.get(info_hash)
-            && was_live
+        if was_live
+            && let Some(hosted) = self.torrents.get_mut(info_hash)
             && hosted.live.is_none()
-            && let Err(e) = self.write_resume(info_hash, hosted)
         {
-            eprintln!("cloved: persisting {}: {e}", hex(info_hash));
+            hosted.checkpoint_logged(&self.state_dir, info_hash);
         }
         Ok(())
     }
@@ -1190,6 +1198,7 @@ where
                 idle_since: None,
                 scanning: rescan,
                 meta,
+                unsaved_stop: false,
                 live: None,
             },
         );
@@ -1669,13 +1678,11 @@ mod tests {
             .unwrap_or(0.0)
     }
 
-    #[test]
-    fn engine_downloads_and_persists_over_the_mock() {
+    fn download_over_the_mock(data: &TempDir) -> (Registry<MockDialer>, [u8; 20], MockNet) {
         let net = MockNet::new();
         let (content, bytes) = fixture("engine-demo");
         let (seed_dest, _seed_dir) = spawn_seeder(&net, &content, &bytes);
 
-        let data = TempDir::new("data");
         let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
         let leech_ep = net.endpoint();
         registry.attach_network(
@@ -1694,12 +1701,71 @@ mod tests {
             assert!(Instant::now() < deadline, "download did not complete");
             std::thread::sleep(Duration::from_millis(50));
         }
+        (registry, info_hash, net)
+    }
+
+    fn reopened_progress_and_downloaded(data: &TempDir, info_hash: &[u8; 20]) -> (f64, u64) {
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(reopened.count(), 1);
+        (
+            first_progress(&mut reopened),
+            reopened.torrents[info_hash].downloaded,
+        )
+    }
+
+    #[test]
+    fn engine_downloads_and_persists_over_the_mock() {
+        let data = TempDir::new("data");
+        let (mut registry, info_hash, _net) = download_over_the_mock(&data);
         registry.persist_progress();
         drop(registry);
 
-        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
-        assert_eq!(reopened.count(), 1);
-        assert!((first_progress(&mut reopened) - 1.0).abs() < f64::EPSILON);
+        let (progress, _) = reopened_progress_and_downloaded(&data, &info_hash);
+        assert!((progress - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn losing_the_router_saves_the_final_progress_and_byte_counts() {
+        let data = TempDir::new("data");
+        let (mut registry, info_hash, _net) = download_over_the_mock(&data);
+        registry.detach_network();
+        let downloaded = registry.torrents[&info_hash].downloaded;
+        assert!(downloaded > 0, "the download moved no bytes");
+        drop(registry);
+
+        let (progress, reopened_downloaded) = reopened_progress_and_downloaded(&data, &info_hash);
+        assert!(
+            (progress - 1.0).abs() < f64::EPSILON,
+            "a finished download came back at {progress}"
+        );
+        assert_eq!(reopened_downloaded, downloaded);
+    }
+
+    #[test]
+    fn a_failed_stop_checkpoint_is_retried_while_offline() {
+        let data = TempDir::new("data");
+        let (mut registry, info_hash, _net) = download_over_the_mock(&data);
+        let resume_path = registry
+            .state_dir
+            .join(format!("{}.resume", hex(&info_hash)));
+        fs::remove_file(&resume_path).unwrap();
+        fs::create_dir(&resume_path).unwrap();
+        fs::write(resume_path.join("blocker"), b"x").unwrap();
+
+        registry.detach_network();
+
+        fs::remove_dir_all(&resume_path).unwrap();
+        registry.persist_progress();
+        assert!(resume_path.is_file(), "the offline pass did not retry");
+        let downloaded = registry.torrents[&info_hash].downloaded;
+        drop(registry);
+
+        let (progress, reopened_downloaded) = reopened_progress_and_downloaded(&data, &info_hash);
+        assert!(
+            (progress - 1.0).abs() < f64::EPSILON,
+            "the retried checkpoint held {progress}"
+        );
+        assert_eq!(reopened_downloaded, downloaded);
     }
 
     #[test]
