@@ -967,13 +967,22 @@ where
             return Err(RemoveError::Scanning);
         }
         self.stop_live(info_hash);
+        let outcome = self.remove_stopped(info_hash, delete_data);
+        self.reconcile();
+        outcome
+    }
+
+    fn remove_stopped(
+        &mut self,
+        info_hash: &[u8; 20],
+        delete_data: bool,
+    ) -> Result<(), RemoveError> {
         if delete_data {
             self.hold_for_retry(info_hash)?;
         }
         let hosted = self.torrents.get(info_hash).ok_or(RemoveError::NotFound)?;
         self.remove_files(info_hash, &hosted.meta, delete_data)?;
         self.torrents.remove(info_hash);
-        self.reconcile();
         Ok(())
     }
 
@@ -2405,8 +2414,18 @@ mod tests {
             eprintln!("skipping: running as root, directory permissions are not enforced");
             return;
         }
+        let net = MockNet::new();
         let data = TempDir::new("remove-state-denied");
         let (mut registry, info_hash) = hosted_with_data(&data, "kept-whole");
+        let ep = net.endpoint();
+        registry.attach_network(
+            ep.dialer(),
+            InboundDemux::new(8),
+            *b"-CV0001-keptkeptkept",
+            quick_swarm(),
+            "kept-b64".to_owned(),
+        );
+        assert_eq!(state_and_have(&mut registry, &info_hash).0, "seeding");
         let state = data.0.join("state");
         fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
 
@@ -2419,7 +2438,8 @@ mod tests {
         assert!(data.0.join("downloads/kept-whole").is_file());
         assert_eq!(
             state_and_have(&mut registry, &info_hash),
-            ("complete".to_owned(), 4)
+            ("seeding".to_owned(), 4),
+            "a refused removal left the torrent offline"
         );
         drop(registry);
 
