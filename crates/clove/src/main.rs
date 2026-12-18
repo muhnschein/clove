@@ -3,7 +3,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clove_core::config::{Config, Defaults, read_config_file};
+use clove_core::config::{Config, Defaults, parse_seed_ratio, read_config_file};
 use clove_core::http::{self, Request};
 use clove_core::json::{self, Value};
 use i2pnet::api;
@@ -36,13 +36,16 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Fail> {
+    run_with(std::env::args().skip(1))
+}
+
+fn run_with(mut args: impl Iterator<Item = String>) -> Result<(), Fail> {
     let mut socket: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut json = false;
     let mut command: Option<String> = None;
     let mut operands: Vec<String> = Vec::new();
 
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--socket" => {
@@ -72,8 +75,14 @@ fn run() -> Result<(), Fail> {
         config: config_path,
     };
     match command.as_deref() {
-        Some("status") => cmd_status(&where_, json),
-        Some("list") => cmd_list(&where_, json),
+        Some(
+            name @ ("add" | "remove" | "pause" | "resume" | "verify" | "priorities" | "sequential"
+            | "seed-ratio" | "completions"),
+        ) if json => Err(Fail::Usage(format!(
+            "{name} has no --json output; only status, list and show do"
+        ))),
+        Some("status") => cmd_status(&where_, json, &operands),
+        Some("list") => cmd_list(&where_, json, &operands),
         Some("add") => cmd_add(&where_, &operands),
         Some("remove") => cmd_remove(&where_, &operands),
         Some("show") => cmd_show(&where_, json, &operands),
@@ -151,7 +160,7 @@ fn expand(
     refs: &[String],
     all: bool,
     with_pending: bool,
-) -> Result<Vec<String>, Fail> {
+) -> Result<Vec<Result<String, Fail>>, Fail> {
     if !all {
         if refs.is_empty() {
             return Err(Fail::Usage(format!(
@@ -164,7 +173,7 @@ fn expand(
         if refs.iter().any(|r| is_index(r)) {
             return resolve_indices(socket, token, refs);
         }
-        return Ok(refs.to_vec());
+        return Ok(refs.iter().cloned().map(Ok).collect());
     }
     if !refs.is_empty() {
         return Err(Fail::Usage(
@@ -175,7 +184,10 @@ fn expand(
     let items = listed
         .as_array()
         .ok_or_else(|| Fail::Failed("daemon did not return a torrent list".to_owned()))?;
-    Ok(listed_targets(items, with_pending))
+    Ok(listed_targets(items, with_pending)
+        .into_iter()
+        .map(Ok)
+        .collect())
 }
 
 fn listed_targets(items: &[Value], with_pending: bool) -> Vec<String> {
@@ -216,34 +228,42 @@ fn is_index(reference: &str) -> bool {
         && reference.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn resolve_indices(socket: &Path, token: &str, refs: &[String]) -> Result<Vec<String>, Fail> {
+fn resolve_indices(
+    socket: &Path,
+    token: &str,
+    refs: &[String],
+) -> Result<Vec<Result<String, Fail>>, Fail> {
     let listed = parse_body(&request(socket, token, "GET", "/v1/torrents", &[])?)?;
     let items = listed
         .as_array()
         .ok_or_else(|| Fail::Failed("daemon did not return a torrent list".to_owned()))?;
-    let mut out = Vec::with_capacity(refs.len());
-    for reference in refs {
-        if !is_index(reference) {
-            out.push(reference.clone());
-            continue;
-        }
-        let position: usize = reference
-            .parse()
-            .map_err(|_| Fail::Usage(format!("{reference} is not a listing position")))?;
-        let hash = position
-            .checked_sub(1)
-            .and_then(|i| items.get(i))
-            .and_then(|item| item.get("info_hash"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Fail::Failed(format!(
-                    "no torrent at position {reference} (the listing has {})",
-                    items.len()
-                ))
-            })?;
-        out.push(hash.to_owned());
+    Ok(resolve_listed(items, refs))
+}
+
+fn resolve_listed(items: &[Value], refs: &[String]) -> Vec<Result<String, Fail>> {
+    refs.iter()
+        .map(|reference| resolve_index(items, reference))
+        .collect()
+}
+
+fn resolve_index(items: &[Value], reference: &str) -> Result<String, Fail> {
+    if !is_index(reference) {
+        return Ok(reference.to_owned());
     }
-    Ok(out)
+    reference
+        .parse::<usize>()
+        .ok()
+        .and_then(|position| position.checked_sub(1))
+        .and_then(|i| items.get(i))
+        .and_then(|item| item.get("info_hash"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Fail::Failed(format!(
+                "no torrent at position {reference} (the listing has {})",
+                items.len()
+            ))
+        })
 }
 
 fn one_target(socket: &Path, token: &str, reference: &str) -> Result<String, Fail> {
@@ -254,37 +274,54 @@ fn one_target(socket: &Path, token: &str, reference: &str) -> Result<String, Fai
     let refs = [reference.to_owned()];
     resolve_indices(socket, token, &refs)?
         .pop()
-        .ok_or_else(|| Fail::Failed(format!("could not resolve {reference}")))
+        .ok_or_else(|| Fail::Failed(format!("could not resolve {reference}")))?
 }
 
-fn for_each<F>(targets: &[String], mut op: F) -> Result<(), Fail>
+fn for_each<F>(targets: Vec<Result<String, Fail>>, mut op: F) -> Result<(), Fail>
 where
     F: FnMut(&str) -> Result<(), Fail>,
 {
-    if let [only] = targets {
-        return op(only);
-    }
+    let total = targets.len();
     let mut failed = 0usize;
     for target in targets {
-        match op(target) {
+        let (hash, outcome) = match target {
+            Ok(hash) => {
+                let outcome = op(&hash);
+                (Some(hash), outcome)
+            }
+            Err(e) => (None, Err(e)),
+        };
+        match outcome {
             Ok(()) => {}
+            Err(e) if total == 1 => return Err(e),
             Err(e @ Fail::Unreachable(_)) => return Err(e),
             Err(Fail::Usage(m) | Fail::Failed(m)) => {
-                eprintln!("clove: {}: {m}", display(target));
+                match hash {
+                    Some(hash) => eprintln!("clove: {}: {m}", display(&hash)),
+                    None => eprintln!("clove: {m}"),
+                }
                 failed += 1;
             }
         }
     }
     if failed > 0 {
-        return Err(Fail::Failed(format!(
-            "{failed} of {} failed",
-            targets.len()
-        )));
+        return Err(Fail::Failed(format!("{failed} of {total} failed")));
     }
     Ok(())
 }
 
-fn cmd_status(where_: &Where, json: bool) -> Result<(), Fail> {
+fn no_operands(command: &str, operands: &[String]) -> Result<(), Fail> {
+    match operands.first() {
+        None => Ok(()),
+        Some(extra) => Err(Fail::Usage(format!(
+            "{command} takes no arguments, got {:?}",
+            display(extra)
+        ))),
+    }
+}
+
+fn cmd_status(where_: &Where, json: bool, operands: &[String]) -> Result<(), Fail> {
+    no_operands("status", operands)?;
     let (socket, token) = resolve(where_)?;
     let body = request(&socket, &token, "GET", "/v1/status", &[])?;
     if json {
@@ -297,7 +334,8 @@ fn cmd_status(where_: &Where, json: bool) -> Result<(), Fail> {
     Ok(())
 }
 
-fn cmd_list(where_: &Where, json: bool) -> Result<(), Fail> {
+fn cmd_list(where_: &Where, json: bool, operands: &[String]) -> Result<(), Fail> {
+    no_operands("list", operands)?;
     let (socket, token) = resolve(where_)?;
     let body = request(&socket, &token, "GET", "/v1/torrents", &[])?;
     if json {
@@ -324,13 +362,17 @@ fn human_duration(secs: u64) -> String {
     }
 }
 
+const ADD_OPTIONS: [(&str, &str); 2] = [("--paused", "paused=1"), ("--sequential", "sequential=1")];
+
 fn cmd_add(where_: &Where, operands: &[String]) -> Result<(), Fail> {
     let mut target: Option<&String> = None;
     let mut flags: Vec<&str> = Vec::new();
     for op in operands {
+        if let Some((_, query)) = ADD_OPTIONS.iter().find(|(option, _)| option == op) {
+            flags.push(query);
+            continue;
+        }
         match op.as_str() {
-            "--paused" => flags.push("paused=1"),
-            "--sequential" => flags.push("sequential=1"),
             other if other.starts_with("--") => {
                 return Err(Fail::Usage(format!("unexpected option {other:?}")));
             }
@@ -374,7 +416,7 @@ fn cmd_remove(where_: &Where, operands: &[String]) -> Result<(), Fail> {
     let (refs, all) = parse_refs(&rest)?;
     let (socket, token) = resolve(where_)?;
     let targets = expand(&socket, &token, &refs, all, true)?;
-    for_each(&targets, |target| {
+    for_each(targets, |target| {
         let path = if delete_data {
             format!("/v1/torrents/{target}?data=1")
         } else {
@@ -409,7 +451,7 @@ fn cmd_action(where_: &Where, operands: &[String], action: &str, done: &str) -> 
     let (refs, all) = parse_refs(operands)?;
     let (socket, token) = resolve(where_)?;
     let targets = expand(&socket, &token, &refs, all, false)?;
-    for_each(&targets, |target| {
+    for_each(targets, |target| {
         request(
             &socket,
             &token,
@@ -426,7 +468,7 @@ fn cmd_verify(where_: &Where, operands: &[String]) -> Result<(), Fail> {
     let (refs, all) = parse_refs(operands)?;
     let (socket, token) = resolve(where_)?;
     let targets = expand(&socket, &token, &refs, all, false)?;
-    for_each(&targets, |target| {
+    for_each(targets, |target| {
         let reply = request(
             &socket,
             &token,
@@ -501,6 +543,12 @@ fn cmd_seed_ratio(where_: &Where, operands: &[String]) -> Result<(), Fail> {
             "seed-ratio needs <torrent> and a ratio like 2 or 1.75".to_owned(),
         ));
     };
+    let milli = parse_seed_ratio(ratio.trim()).ok_or_else(|| {
+        Fail::Usage(format!(
+            "{:?} is not a ratio; give one like 2 or 1.75, or 0 to follow the daemon's seed_ratio",
+            display(ratio)
+        ))
+    })?;
     let (socket, token) = resolve(where_)?;
     let info_hash = one_target(&socket, &token, info_hash)?;
     request(
@@ -510,23 +558,33 @@ fn cmd_seed_ratio(where_: &Where, operands: &[String]) -> Result<(), Fail> {
         &format!("/v1/torrents/{info_hash}/seed-ratio"),
         ratio.as_bytes(),
     )?;
-    if ratio == "0" {
-        println!(
-            "{} now follows the daemon's seed_ratio",
-            display(&info_hash)
-        );
-    } else {
-        println!("{} will stop seeding at {ratio}", display(&info_hash));
-    }
+    println!("{}", seed_ratio_set(&info_hash, milli));
     Ok(())
 }
 
+fn seed_ratio_set(info_hash: &str, milli: u64) -> String {
+    if milli == 0 {
+        format!("{} now follows the daemon's seed_ratio", display(info_hash))
+    } else {
+        format!(
+            "{} will stop seeding at {}",
+            display(info_hash),
+            thousandths(milli)
+        )
+    }
+}
+
+fn thousandths(milli: u64) -> String {
+    format!("{}.{:03}", milli / 1000, milli % 1000)
+}
+
 fn cmd_completions(operands: &[String]) -> Result<(), Fail> {
-    let shell = operands
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| Fail::Usage("completions needs a shell: bash, zsh, or fish".to_owned()))?;
-    let script = match shell {
+    let [shell] = operands else {
+        return Err(Fail::Usage(
+            "completions needs one shell: bash, zsh, or fish".to_owned(),
+        ));
+    };
+    let script = match shell.as_str() {
         "bash" => include_str!("completions/clove.bash"),
         "zsh" => include_str!("completions/_clove.zsh"),
         "fish" => include_str!("completions/clove.fish"),
@@ -581,15 +639,15 @@ fn render_detail(value: &Value) -> String {
                 || cell(field),
                 |milli| {
                     if milli == 0 && key == "seed_ratio" {
-                        "unlimited (follows the daemon)".to_owned()
+                        "follows the daemon's seed_ratio".to_owned()
                     } else {
-                        format!("{}.{:03}", milli / 1000, milli % 1000)
+                        thousandths(milli)
                     }
                 },
             ),
             "progress" => field
                 .as_f64()
-                .map_or_else(|| cell(field), |p| format!("{:.0}%", p * 100.0)),
+                .map_or_else(|| cell(field), |p| format!("{}%", percent(p))),
             _ => cell(field),
         };
         let _ = writeln!(out, "{key:<19}  {rendered}");
@@ -867,7 +925,22 @@ fn progress_cell(progress: Option<f64>) -> String {
     while bar.chars().count() < BAR_CELLS {
         bar.push('░');
     }
-    format!("{bar} {:>3}%", (fraction * 100.0) as u64)
+    format!("{bar} {:>3}%", percent(fraction))
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "display only: the value is clamped to 0..=99 before the cast"
+)]
+fn percent(fraction: f64) -> u64 {
+    if fraction >= 1.0 {
+        return 100;
+    }
+    if fraction.is_nan() || fraction <= 0.0 {
+        return 0;
+    }
+    (fraction * 100.0 + 1e-9).floor().min(99.0) as u64
 }
 
 fn field_str(item: &Value, key: &str) -> String {
@@ -1298,6 +1371,51 @@ mod tests {
     }
 
     #[test]
+    fn a_percentage_rounds_down_and_saves_100_for_every_piece() {
+        for pieces in 1u64..=1000 {
+            for have in 0..=pieces {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "test counts stay far below 2^52"
+                )]
+                let fraction = have as f64 / pieces as f64;
+                assert_eq!(
+                    percent(fraction),
+                    have * 100 / pieces,
+                    "{have} of {pieces} pieces"
+                );
+            }
+        }
+        for (odd, want) in [
+            (f64::NAN, 0),
+            (f64::NEG_INFINITY, 0),
+            (-1.0, 0),
+            (f64::INFINITY, 100),
+            (2.0, 100),
+            (1.0 - f64::EPSILON, 99),
+        ] {
+            assert_eq!(percent(odd), want, "{odd}");
+        }
+    }
+
+    #[test]
+    fn show_and_list_agree_on_a_download_one_piece_short() {
+        let item = obj(&[
+            ("name", Value::from("test")),
+            ("pieces", Value::UInt(201)),
+            ("have", Value::UInt(200)),
+            ("progress", Value::Float(200.0 / 201.0)),
+        ]);
+        let detail = render_detail(&item);
+        assert!(detail.contains("progress             99%\n"), "{detail}");
+        let list = render_list(&Value::Null, &Value::Array(vec![item]));
+        assert!(list.contains(" 99%  "), "{list}");
+        assert!(!detail.contains("100%") && !list.contains("100%"));
+        let done = render_detail(&obj(&[("progress", Value::Float(1.0))]));
+        assert!(done.contains("progress             100%\n"), "{done}");
+    }
+
+    #[test]
     fn whole_sizes_and_rates_drop_the_decimal_without_lying() {
         assert_eq!(whole_size(0), "0 B");
         assert_eq!(whole_size(1023), "1023 B");
@@ -1378,6 +1496,63 @@ mod tests {
     }
 
     #[test]
+    fn a_torrent_following_the_daemon_never_claims_to_be_unlimited() {
+        let detail = |milli: u64| {
+            render_detail(&obj(&[
+                ("ratio", Value::UInt(500)),
+                ("seed_ratio", Value::UInt(milli)),
+            ]))
+        };
+        let follows = detail(0);
+        assert!(
+            follows.contains("seed_ratio           follows the daemon's seed_ratio\n"),
+            "{follows}"
+        );
+        assert!(!follows.contains("unlimited"), "{follows}");
+        assert!(
+            follows.contains("ratio                0.500\n"),
+            "{follows}"
+        );
+        assert!(detail(1750).contains("seed_ratio           1.750\n"));
+    }
+
+    #[test]
+    fn every_spelling_of_zero_confirms_the_same_way_the_daemon_reads_it() {
+        let hash = "a".repeat(40);
+        for zero in ["0", "0.0", "0.000", "00", ".0", "0."] {
+            let milli = parse_seed_ratio(zero).expect("a zero ratio");
+            assert_eq!(
+                seed_ratio_set(&hash, milli),
+                format!("{hash} now follows the daemon's seed_ratio"),
+                "{zero:?}"
+            );
+        }
+        for (ratio, shown) in [("2", "2.000"), ("1.75", "1.750"), ("0.001", "0.001")] {
+            let milli = parse_seed_ratio(ratio).expect("a ratio");
+            assert_eq!(
+                seed_ratio_set(&hash, milli),
+                format!("{hash} will stop seeding at {shown}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_ratio_the_daemon_would_refuse_is_a_usage_error_before_any_request() {
+        let nowhere = Where {
+            socket: Some(PathBuf::from("/nonexistent/clove.sock")),
+            config: Some(PathBuf::from("/nonexistent/clove.conf")),
+        };
+        for bad in ["", "two", "1.2345", "-1", "1e3", "1,5"] {
+            let err = cmd_seed_ratio(&nowhere, &["1".to_owned(), bad.to_owned()])
+                .expect_err("a bad ratio");
+            assert!(
+                matches!(&err, Fail::Usage(m) if m.contains("is not a ratio")),
+                "{bad:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn priority_names() {
         assert_eq!(priority_name(0), "skip");
         assert_eq!(priority_name(1), "normal");
@@ -1444,18 +1619,22 @@ mod tests {
         assert_eq!(human_rate(Some(1024 * 1024)), "1.0 MiB/s");
     }
 
+    fn found(hashes: &[&str]) -> Vec<Result<String, Fail>> {
+        hashes.iter().map(|s| Ok((*s).to_owned())).collect()
+    }
+
     #[test]
     fn a_bulk_command_reports_the_worst_outcome() {
-        let solo = vec!["a".to_owned()];
-        let err = for_each(&solo, |_| Err(Fail::Failed("no such torrent".to_owned())));
+        let err = for_each(found(&["a"]), |_| {
+            Err(Fail::Failed("no such torrent".to_owned()))
+        });
         assert!(matches!(err, Err(Fail::Failed(m)) if m == "no such torrent"));
-        assert!(for_each(&solo, |_| Ok(())).is_ok());
+        assert!(for_each(found(&["a"]), |_| Ok(())).is_ok());
 
-        let many: Vec<String> = ["a", "b", "c"].iter().map(|s| (*s).to_owned()).collect();
-        assert!(for_each(&many, |_| Ok(())).is_ok());
+        assert!(for_each(found(&["a", "b", "c"]), |_| Ok(())).is_ok());
 
         let mut seen = Vec::new();
-        let out = for_each(&many, |t| {
+        let out = for_each(found(&["a", "b", "c"]), |t| {
             seen.push(t.to_owned());
             if t == "b" {
                 Err(Fail::Failed("already paused".to_owned()))
@@ -1467,12 +1646,52 @@ mod tests {
         assert!(matches!(out, Err(Fail::Failed(m)) if m == "1 of 3 failed"));
 
         let mut tried = 0;
-        let out = for_each(&many, |_| {
+        let out = for_each(found(&["a", "b", "c"]), |_| {
             tried += 1;
             Err(Fail::Unreachable("no socket".to_owned()))
         });
         assert_eq!(tried, 1, "gave up after the first");
         assert!(matches!(out, Err(Fail::Unreachable(_))));
+    }
+
+    #[test]
+    fn a_missing_listing_position_does_not_stop_the_torrents_that_were_found() {
+        let items = vec![
+            obj(&[("info_hash", Value::from("a".repeat(40)))]),
+            obj(&[("info_hash", Value::from("b".repeat(40)))]),
+        ];
+        let refs: Vec<String> = ["1", "99", "0", "abcd", "2"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let targets = resolve_listed(&items, &refs);
+        assert_eq!(targets.len(), refs.len(), "one outcome per reference");
+        assert!(matches!(&targets[0], Ok(h) if *h == "a".repeat(40)));
+        assert!(
+            matches!(&targets[1], Err(Fail::Failed(m)) if m == "no torrent at position 99 (the listing has 2)"),
+            "{:?}",
+            targets[1]
+        );
+        assert!(matches!(&targets[2], Err(Fail::Failed(m)) if m.contains("position 0")));
+        assert!(matches!(&targets[3], Ok(h) if h == "abcd"));
+        assert!(matches!(&targets[4], Ok(h) if *h == "b".repeat(40)));
+
+        let mut acted = Vec::new();
+        let out = for_each(targets, |t| {
+            acted.push(t.to_owned());
+            Ok(())
+        });
+        assert_eq!(acted, ["a".repeat(40), "abcd".to_owned(), "b".repeat(40)]);
+        assert!(matches!(out, Err(Fail::Failed(m)) if m == "2 of 5 failed"));
+
+        let lone = resolve_listed(&items, &["99".to_owned()]);
+        let mut called = false;
+        let out = for_each(lone, |_| {
+            called = true;
+            Ok(())
+        });
+        assert!(!called);
+        assert!(matches!(out, Err(Fail::Failed(m)) if m.starts_with("no torrent at position 99")));
     }
 
     #[test]
@@ -1493,7 +1712,10 @@ mod tests {
                 false,
                 false
             )
-            .expect("refs"),
+            .expect("refs")
+            .into_iter()
+            .map(|t| t.expect("a plain reference"))
+            .collect::<Vec<_>>(),
             vec!["3f2a".to_owned(), "9b1c".to_owned()]
         );
     }
@@ -1620,6 +1842,82 @@ mod tests {
         assert!(matches!(resolve(&missing), Err(Fail::Usage(_))));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn add_branch(script: &str) -> &str {
+        let start = script.find("add)").expect("an add branch");
+        let branch = &script[start..];
+        &branch[..branch.find(";;").expect("the add branch ends")]
+    }
+
+    #[test]
+    fn every_completion_script_offers_the_add_options() {
+        let bash = add_branch(include_str!("completions/clove.bash"));
+        let zsh = add_branch(include_str!("completions/_clove.zsh"));
+        let fish: Vec<&str> = include_str!("completions/clove.fish")
+            .lines()
+            .filter(|line| line.contains("__fish_seen_subcommand_from add'"))
+            .collect();
+        for (option, _) in ADD_OPTIONS {
+            assert!(bash.contains(option), "bash completion lacks add {option}");
+            assert!(zsh.contains(option), "zsh completion lacks add {option}");
+            let long = format!(" -l {} ", option.trim_start_matches("--"));
+            assert!(
+                fish.iter().any(|line| line.contains(&long)),
+                "fish completion lacks add {option}"
+            );
+        }
+    }
+
+    fn invoke(args: &[&str]) -> Result<(), Fail> {
+        let mut all = vec![
+            "--socket",
+            "/nonexistent/clove.sock",
+            "-c",
+            "/nonexistent/clove.conf",
+        ];
+        all.extend_from_slice(args);
+        run_with(all.into_iter().map(str::to_owned))
+    }
+
+    #[test]
+    fn a_wrong_command_line_is_refused_before_the_daemon_is_asked() {
+        for args in [
+            &["status", "--typo"][..],
+            &["status", "extra"],
+            &["list", "extra"],
+            &["list", "--json", "--typo"],
+            &["completions"],
+            &["completions", "bash", "extra"],
+            &["completions", "tcsh"],
+            &["add", "--json", "x.torrent"],
+            &["--json", "pause", "1"],
+            &["remove", "1", "--json"],
+            &["resume", "--all", "--json"],
+            &["verify", "1", "--json"],
+            &["priorities", "1", "1,0", "--json"],
+            &["sequential", "1", "on", "--json"],
+            &["seed-ratio", "1", "2", "--json"],
+            &["completions", "bash", "--json"],
+        ] {
+            let out = invoke(args);
+            assert!(
+                matches!(&out, Err(Fail::Usage(m)) if !m.starts_with("reading /nonexistent")),
+                "{args:?}: {out:?}"
+            );
+        }
+        for args in [
+            &["status"][..],
+            &["list", "--json"],
+            &["show", "1", "--json"],
+        ] {
+            let out = invoke(args);
+            assert!(
+                matches!(&out, Err(Fail::Usage(m)) if m.starts_with("reading /nonexistent/clove.conf")),
+                "{args:?} got as far as the configuration: {out:?}"
+            );
+        }
+        assert!(invoke(&["completions", "zsh"]).is_ok());
     }
 
     #[test]
