@@ -200,7 +200,7 @@ until run status 2>/dev/null | grep -q "waiting-for-router"; do
     [ "$waited" -gt 200 ] && fail "the daemon never reported waiting-for-router without a bridge"
     sleep 0.1
 done
-run add "magnet:?xt=urn:btih:$info_hash&tr=http://tracker.trace.i2p/a" >/dev/null || fail "could not add a magnet"
+run add "magnet:?xt=urn:btih:$info_hash&tr=http%3A%2F%2Ftracker.trace.i2p%2Fa" >/dev/null || fail "could not add a magnet"
 python3 "$root/ci/fake-sam.py" "$sam_port" "$info_hash" "$work/magnet.req" 2>>"$work/sam.log" &
 sam_pid=$!
 gets() { grep -c '^GET ' "$work/magnet.req" 2>/dev/null || echo 0; }
