@@ -298,7 +298,7 @@ fn sweep(seed: u64, mode: Mode, endgame: Option<u32>, geometry: Geometry) {
                 let endgame_now = model.in_endgame();
                 let expect_work = want > 0 && model.work_for(&field);
 
-                let offered = picker.pick(&field, want);
+                let offered = picker.pick(&field, want, |_, _| false);
 
                 assert!(
                     offered.len() <= want,
@@ -511,7 +511,7 @@ fn a_torrent_always_drains_to_completion() {
                 }
             }
 
-            let offered = picker.pick(&everything, 4);
+            let offered = picker.pick(&everything, 4, |_, _| false);
             if offered.is_empty() {
                 assert!(
                     model.in_flight_total() > 0 || !model.work_for(&everything),

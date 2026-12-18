@@ -64,11 +64,13 @@ where
     budget: Arc<PeerBudget>,
     torrents: BTreeMap<[u8; 20], Hosted>,
     pending: BTreeMap<[u8; 20], PendingMagnet>,
+    next_generation: u64,
     network: Option<Network<D>>,
 }
 
 struct PendingMagnet {
     magnet: Magnet,
+    generation: u64,
     claimed: bool,
     progress: FetchProgress,
 }
@@ -228,6 +230,14 @@ impl Hosted {
         self.rate_mark = Some((now, self.uploaded, self.downloaded));
     }
 
+    fn confirm_durable(&mut self, durable: &Bitfield) {
+        let mut verified = Bitfield::empty(self.have.len());
+        for piece in durable.iter_present().filter(|&piece| self.have.has(piece)) {
+            verified.set(piece);
+        }
+        self.verified = verified;
+    }
+
     fn resume(&self, info_hash: [u8; 20]) -> Resume {
         Resume {
             info_hash,
@@ -356,6 +366,7 @@ where
             budget: PeerBudget::new(limits.peer_limit),
             torrents: BTreeMap::new(),
             pending: BTreeMap::new(),
+            next_generation: 0,
             network: None,
         };
         registry.load_all()?;
@@ -462,24 +473,25 @@ where
         info_hash: &[u8; 20],
         milli: u64,
     ) -> Result<(), ActionError> {
-        {
-            let default_ratio = self.limits.seed_ratio_milli;
-            let hosted = self
-                .torrents
-                .get_mut(info_hash)
-                .ok_or(ActionError::NotFound)?;
-            hosted.seed_ratio_milli = milli;
-            if hosted.wanted == Wanted::Paused(Why::SeedRatio) {
-                let ratio = hosted.effective_seed_ratio(default_ratio);
-                if ratio == 0 || hosted.ratio_milli() < ratio {
-                    hosted.wanted = Wanted::Running;
-                }
+        let default_ratio = self.limits.seed_ratio_milli;
+        let hosted = self
+            .torrents
+            .get_mut(info_hash)
+            .ok_or(ActionError::NotFound)?;
+        let previous = (hosted.seed_ratio_milli, hosted.wanted);
+        hosted.seed_ratio_milli = milli;
+        if hosted.wanted == Wanted::Paused(Why::SeedRatio) {
+            let ratio = hosted.effective_seed_ratio(default_ratio);
+            if ratio == 0 || hosted.ratio_milli() < ratio {
+                hosted.wanted = Wanted::Running;
             }
         }
+        if let Err(e) = write_resume_file(&self.state_dir, info_hash, &hosted.resume(*info_hash)) {
+            (hosted.seed_ratio_milli, hosted.wanted) = previous;
+            return Err(ActionError::Io(e));
+        }
         self.reconcile();
-        let hosted = self.torrents.get(info_hash).ok_or(ActionError::NotFound)?;
-        write_resume_file(&self.state_dir, info_hash, &hosted.resume(*info_hash))
-            .map_err(ActionError::Io)
+        Ok(())
     }
 
     pub(crate) fn detach_network(&mut self) {
@@ -626,12 +638,16 @@ where
         self.refresh();
         self.enforce_seed_limits();
         self.reconcile();
+        self.write_checkpoints();
+    }
+
+    fn write_checkpoints(&mut self) {
         for (info_hash, hosted) in &mut self.torrents {
             let Some(live) = &hosted.live else {
                 continue;
             };
             match live.torrent.sync_storage() {
-                Ok(durable) => hosted.verified = durable,
+                Ok(durable) => hosted.confirm_durable(&durable),
                 Err(e) => eprintln!("cloved: syncing {}: {e}", hex(info_hash)),
             }
             if let Err(e) =
@@ -743,25 +759,38 @@ where
             uri.as_bytes(),
         )
         .map_err(AddError::Io)?;
+        self.insert_pending(magnet);
+        Ok(info_hash)
+    }
+
+    fn insert_pending(&mut self, magnet: Magnet) {
+        let generation = self.next_generation;
+        self.next_generation += 1;
         self.pending.insert(
-            info_hash,
+            magnet.info_hash,
             PendingMagnet {
                 magnet,
+                generation,
                 claimed: false,
                 progress: FetchProgress::default(),
             },
         );
-        Ok(info_hash)
     }
 
-    pub(crate) fn claim_fetch(&mut self, info_hash: &[u8; 20]) -> bool {
+    pub(crate) fn claim_fetch(&mut self, info_hash: &[u8; 20]) -> Option<u64> {
         match self.pending.get_mut(info_hash) {
             Some(pending) if !pending.claimed => {
                 pending.claimed = true;
-                true
+                Some(pending.generation)
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    fn owned_pending(&self, info_hash: &[u8; 20], generation: u64) -> Option<&PendingMagnet> {
+        self.pending
+            .get(info_hash)
+            .filter(|pending| pending.generation == generation)
     }
 
     pub(crate) fn pending_hashes(&self) -> Vec<[u8; 20]> {
@@ -784,10 +813,15 @@ where
     pub(crate) fn note_fetch_round(
         &mut self,
         info_hash: &[u8; 20],
+        generation: u64,
         rounds: u32,
         round: &crate::FetchRound,
     ) {
-        if let Some(pending) = self.pending.get_mut(info_hash) {
+        if let Some(pending) = self
+            .pending
+            .get_mut(info_hash)
+            .filter(|pending| pending.generation == generation)
+        {
             pending.progress = FetchProgress {
                 rounds,
                 peers_known: round.peers_returned,
@@ -803,8 +837,12 @@ where
         clippy::option_option,
         reason = "the two Nones mean different things: gone vs. not-yet"
     )]
-    pub(crate) fn fetch_context(&self, info_hash: &[u8; 20]) -> Option<Option<FetchContext<D>>> {
-        let pending = self.pending.get(info_hash)?;
+    pub(crate) fn fetch_context(
+        &self,
+        info_hash: &[u8; 20],
+        generation: u64,
+    ) -> Option<Option<FetchContext<D>>> {
+        let pending = self.owned_pending(info_hash, generation)?;
         Some(self.network.as_ref().map(|network| FetchContext {
             trackers: pending.magnet.trackers.clone(),
             dialer: network.dialer.clone(),
@@ -817,12 +855,16 @@ where
     pub(crate) fn complete_magnet(
         &mut self,
         info_hash: &[u8; 20],
+        generation: u64,
         torrent_bytes: &[u8],
-    ) -> Result<ScanJob, AddError> {
+    ) -> Result<Option<ScanJob>, AddError> {
+        if self.owned_pending(info_hash, generation).is_none() {
+            return Ok(None);
+        }
         let (_, job) = self.add_torrent(torrent_bytes, AddOptions::default())?;
         self.pending.remove(info_hash);
         let _ = fs::remove_file(self.state_dir.join(format!("{}.magnet", hex(info_hash))));
-        Ok(job)
+        Ok(Some(job))
     }
 
     pub(crate) fn set_paused(
@@ -830,26 +872,35 @@ where
         info_hash: &[u8; 20],
         paused: bool,
     ) -> Result<(), ActionError> {
-        {
-            let hosted = self
-                .torrents
-                .get_mut(info_hash)
-                .ok_or(ActionError::NotFound)?;
-            if !paused && hosted.scanning {
-                return Err(ActionError::BadInput(
-                    "a verification is running for this torrent; it will start on its own when that finishes",
-                ));
-            }
-            hosted.wanted = if paused {
-                Wanted::Paused(Why::Operator)
-            } else {
-                Wanted::Running
-            };
+        let hosted = self
+            .torrents
+            .get_mut(info_hash)
+            .ok_or(ActionError::NotFound)?;
+        if !paused && hosted.scanning {
+            return Err(ActionError::BadInput(
+                "a verification is running for this torrent; it will start on its own when that finishes",
+            ));
+        }
+        let previous = hosted.wanted;
+        let was_live = hosted.live.is_some();
+        hosted.wanted = if paused {
+            Wanted::Paused(Why::Operator)
+        } else {
+            Wanted::Running
+        };
+        if let Err(e) = write_resume_file(&self.state_dir, info_hash, &hosted.resume(*info_hash)) {
+            hosted.wanted = previous;
+            return Err(ActionError::Io(e));
         }
         self.reconcile();
-        let hosted = self.torrents.get(info_hash).ok_or(ActionError::NotFound)?;
-        let resume = hosted.resume(*info_hash);
-        write_resume_file(&self.state_dir, info_hash, &resume).map_err(ActionError::Io)
+        if let Some(hosted) = self.torrents.get(info_hash)
+            && was_live
+            && hosted.live.is_none()
+            && let Err(e) = self.write_resume(info_hash, hosted)
+        {
+            eprintln!("cloved: persisting {}: {e}", hex(info_hash));
+        }
+        Ok(())
     }
 
     pub(crate) fn set_priorities(
@@ -870,13 +921,15 @@ where
             return Err(ActionError::BadInput("priorities must be 0, 1, or 2"));
         }
         let count = priorities.len();
-        hosted.priorities = priorities;
+        let previous = std::mem::replace(&mut hosted.priorities, priorities);
+        if let Err(e) = write_resume_file(&self.state_dir, info_hash, &hosted.resume(*info_hash)) {
+            hosted.priorities = previous;
+            return Err(ActionError::Io(e));
+        }
         if let Some(live) = &hosted.live {
             live.torrent
                 .set_piece_priorities(&hosted.meta.piece_priorities(&hosted.priorities));
         }
-        let resume = hosted.resume(*info_hash);
-        write_resume_file(&self.state_dir, info_hash, &resume).map_err(ActionError::Io)?;
         Ok(count)
     }
 
@@ -889,12 +942,15 @@ where
             .torrents
             .get_mut(info_hash)
             .ok_or(ActionError::NotFound)?;
-        hosted.sequential = sequential;
+        let previous = std::mem::replace(&mut hosted.sequential, sequential);
+        if let Err(e) = write_resume_file(&self.state_dir, info_hash, &hosted.resume(*info_hash)) {
+            hosted.sequential = previous;
+            return Err(ActionError::Io(e));
+        }
         if let Some(live) = &hosted.live {
             live.torrent.set_mode(hosted.mode());
         }
-        let resume = hosted.resume(*info_hash);
-        write_resume_file(&self.state_dir, info_hash, &resume).map_err(ActionError::Io)
+        Ok(())
     }
 
     pub(crate) fn begin_verify(&mut self, info_hash: &[u8; 20]) -> Result<ScanJob, ActionError> {
@@ -1098,14 +1154,7 @@ where
             let _ = fs::remove_file(path);
             return Ok(());
         }
-        self.pending.insert(
-            magnet.info_hash,
-            PendingMagnet {
-                magnet,
-                claimed: false,
-                progress: FetchProgress::default(),
-            },
-        );
+        self.insert_pending(magnet);
         Ok(())
     }
 
@@ -1706,6 +1755,94 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_taken_while_pieces_complete_still_loads() {
+        let net = MockNet::new();
+        let (content, bytes) = fixture("checkpoint-race-demo");
+        let (seed_dest, _seed_dir) = spawn_seeder(&net, &content, &bytes);
+
+        let data = TempDir::new("checkpoint-race");
+        let held = [0u32, 1];
+        {
+            let meta = MetaInfo::parse(&bytes).unwrap();
+            let storage = Storage::create(&meta, &data.0.join("downloads"), false).unwrap();
+            for &p in &held {
+                let start = p as usize * BLOCK_LEN as usize;
+                let end = start + storage.piece_len(p) as usize;
+                storage.write_block(p, 0, &content[start..end]).unwrap();
+            }
+            storage.sync_all().unwrap();
+        }
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let leech_ep = net.endpoint();
+        registry.attach_network(
+            leech_ep.dialer(),
+            InboundDemux::new(8),
+            *b"-CV0001-racerracerra",
+            quick_swarm(),
+            "racer-b64".to_owned(),
+        );
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        let resume_path = data.0.join(format!("state/{}.resume", hex(&info_hash)));
+
+        registry.refresh();
+        let snapshot: Vec<u32> = registry.torrents[&info_hash].have.iter_present().collect();
+        assert_eq!(
+            snapshot, held,
+            "the progress snapshot must hold only the pre-seeded pieces"
+        );
+        assert!(!registry.torrents[&info_hash].have.is_full());
+
+        registry.add_peer(&info_hash, seed_dest).unwrap();
+        let torrent = Arc::clone(
+            &registry.torrents[&info_hash]
+                .live
+                .as_ref()
+                .expect("the torrent is running")
+                .torrent,
+        );
+        assert!(
+            torrent.wait_complete(Duration::from_secs(20)),
+            "download did not complete"
+        );
+        assert!(torrent.have().is_full());
+        drop(torrent);
+
+        fs::remove_file(&resume_path).unwrap();
+        registry.write_checkpoints();
+        let raced = Resume::decode(&fs::read(&resume_path).expect("the checkpoint was written"))
+            .expect("a checkpoint taken while pieces complete must decode");
+        assert_eq!(raced.info_hash, info_hash);
+        let raced_have = Bitfield::from_bytes(&raced.have, raced.num_pieces).unwrap();
+        let raced_verified = Bitfield::from_bytes(&raced.verified, raced.num_pieces).unwrap();
+        assert_eq!(raced_have.iter_present().collect::<Vec<_>>(), held);
+        assert_eq!(
+            raced_verified.iter_present().collect::<Vec<_>>(),
+            held,
+            "the checkpoint must confirm exactly the synced pieces its progress holds"
+        );
+        let reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(
+            reopened.count(),
+            1,
+            "a checkpoint taken while pieces complete dropped the torrent"
+        );
+        drop(reopened);
+
+        registry.persist_progress();
+        let settled = Resume::decode(&fs::read(&resume_path).unwrap())
+            .expect("the next checkpoint must decode");
+        assert_eq!(
+            settled.verified, settled.have,
+            "the next checkpoint must confirm every piece it holds"
+        );
+        drop(registry);
+
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(reopened.count(), 1);
+        assert!((first_progress(&mut reopened) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn pause_takes_the_engine_offline_and_resume_restores_it() {
         let net = MockNet::new();
         let (_content, bytes) = fixture("pause-demo");
@@ -1732,6 +1869,37 @@ mod tests {
 
         registry.set_paused(&info_hash, false).unwrap();
         registry.add_peer(&info_hash, DestHash([0xEE; 32])).unwrap();
+    }
+
+    #[test]
+    fn pausing_saves_the_progress_the_engine_made() {
+        let net = MockNet::new();
+        let (content, bytes) = fixture("pause-progress");
+        let (seed_dest, _seed_dir) = spawn_seeder(&net, &content, &bytes);
+
+        let data = TempDir::new("pause-progress");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        attach_mock_network(&mut registry, &net);
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        registry.add_peer(&info_hash, seed_dest).unwrap();
+        let torrent = Arc::clone(
+            &registry.torrents[&info_hash]
+                .live
+                .as_ref()
+                .expect("running")
+                .torrent,
+        );
+        assert!(
+            torrent.wait_complete(Duration::from_secs(20)),
+            "download did not complete"
+        );
+
+        registry.set_paused(&info_hash, true).expect("pause");
+        drop(registry);
+
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert!((first_progress(&mut reopened) - 1.0).abs() < f64::EPSILON);
+        assert_eq!(states(&mut reopened), ["paused"]);
     }
 
     #[test]
@@ -1797,13 +1965,17 @@ mod tests {
             hex(&info_hash)
         );
         registry.add_magnet(&uri).unwrap();
-        let ctx = registry.fetch_context(&info_hash).unwrap().unwrap();
+        let generation = registry.claim_fetch(&info_hash).unwrap();
+        let ctx = registry
+            .fetch_context(&info_hash, generation)
+            .unwrap()
+            .unwrap();
         let (found, round) = crate::try_fetch_round(&ctx, info_hash, true);
         assert!(
             found.is_none(),
             "an unresolvable tracker yields no metadata"
         );
-        registry.note_fetch_round(&info_hash, 1, &round);
+        registry.note_fetch_round(&info_hash, generation, 1, &round);
 
         let error = round.last_error.expect("a failed round records its reason");
         assert!(
@@ -1879,17 +2051,23 @@ mod tests {
             hex(&info_hash)
         );
         assert_eq!(registry.add_magnet(&uri).unwrap(), info_hash);
-        assert!(registry.claim_fetch(&info_hash));
-        assert!(!registry.claim_fetch(&info_hash), "claim is once-only");
+        let generation = registry.claim_fetch(&info_hash).unwrap();
+        assert!(
+            registry.claim_fetch(&info_hash).is_none(),
+            "claim is once-only"
+        );
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut rounds = 0;
         loop {
             assert!(Instant::now() < deadline, "metadata fetch did not finish");
-            let ctx = registry.fetch_context(&info_hash).unwrap().unwrap();
+            let ctx = registry
+                .fetch_context(&info_hash, generation)
+                .unwrap()
+                .unwrap();
             rounds += 1;
             let (found, round) = crate::try_fetch_round(&ctx, info_hash, true);
-            registry.note_fetch_round(&info_hash, rounds, &round);
+            registry.note_fetch_round(&info_hash, generation, rounds, &round);
             let listed = registry.list();
             let pending = listed
                 .as_array()
@@ -1906,14 +2084,17 @@ mod tests {
                 );
             }
             if let Some(bytes) = found {
-                let job = registry.complete_magnet(&info_hash, &bytes).unwrap();
+                let job = registry
+                    .complete_magnet(&info_hash, generation, &bytes)
+                    .unwrap()
+                    .expect("the fetch still owns the magnet");
                 let scanned = job.run();
                 registry.finish_scan(&job, scanned).unwrap();
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(registry.fetch_context(&info_hash).is_none());
+        assert!(registry.fetch_context(&info_hash, generation).is_none());
 
         let deadline = Instant::now() + Duration::from_secs(20);
         while first_progress(&mut registry) < 1.0 {
@@ -2109,11 +2290,15 @@ mod tests {
             hex(&info_hash)
         );
         registry.add_magnet(&uri).unwrap();
-        let ctx = registry.fetch_context(&info_hash).unwrap().unwrap();
+        let generation = registry.claim_fetch(&info_hash).unwrap();
+        let ctx = registry
+            .fetch_context(&info_hash, generation)
+            .unwrap()
+            .unwrap();
         let (found, round) = crate::try_fetch_round(&ctx, info_hash, true);
         assert!(found.is_none(), "there was nobody to fetch from");
         assert_eq!(round.peers_tried, 1, "the peer was dialed");
-        registry.note_fetch_round(&info_hash, 1, &round);
+        registry.note_fetch_round(&info_hash, generation, 1, &round);
 
         let error = round
             .last_error
@@ -2133,6 +2318,97 @@ mod tests {
     }
 
     #[test]
+    fn a_magnet_removed_during_its_fetch_stays_removed() {
+        let data = TempDir::new("remove-mid-fetch");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (_, bytes) = fixture("removed-mid-fetch");
+        let info_hash = MetaInfo::parse(&bytes).unwrap().info_hash.0;
+        registry
+            .add_magnet(&format!("magnet:?xt=urn:btih:{}", hex(&info_hash)))
+            .unwrap();
+        let generation = registry.claim_fetch(&info_hash).unwrap();
+        registry.remove(&info_hash, false).unwrap();
+
+        assert!(
+            registry
+                .complete_magnet(&info_hash, generation, &bytes)
+                .unwrap()
+                .is_none(),
+            "a late fetch result was accepted after removal"
+        );
+        assert_eq!(registry.count(), 0, "the removed torrent came back");
+        assert!(registry.pending_hashes().is_empty());
+        assert!(
+            !data
+                .0
+                .join(format!("state/{}.torrent", hex(&info_hash)))
+                .exists(),
+            "the removed torrent's metainfo was persisted"
+        );
+        let reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(reopened.count(), 0, "the removed torrent loads on restart");
+        assert!(reopened.pending_hashes().is_empty());
+    }
+
+    #[test]
+    fn a_stale_fetch_cannot_touch_a_readded_magnet() {
+        let data = TempDir::new("readd-mid-fetch");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (_, bytes) = fixture("readded-mid-fetch");
+        let info_hash = MetaInfo::parse(&bytes).unwrap().info_hash.0;
+        let uri = format!("magnet:?xt=urn:btih:{}", hex(&info_hash));
+        registry.add_magnet(&uri).unwrap();
+        let stale = registry.claim_fetch(&info_hash).unwrap();
+        registry.remove(&info_hash, false).unwrap();
+        registry.add_magnet(&uri).unwrap();
+        let current = registry
+            .claim_fetch(&info_hash)
+            .expect("the re-added magnet is claimable");
+        assert_ne!(stale, current);
+
+        assert!(
+            registry.fetch_context(&info_hash, stale).is_none(),
+            "the stale fetch was told to keep going"
+        );
+        assert!(registry.fetch_context(&info_hash, current).is_some());
+
+        let round = crate::FetchRound {
+            last_error: Some("stale round".to_owned()),
+            ..crate::FetchRound::default()
+        };
+        registry.note_fetch_round(&info_hash, stale, 7, &round);
+        let listed = registry.list();
+        let entry = listed
+            .as_array()
+            .and_then(|items| items.first().cloned())
+            .expect("the re-added magnet is listed");
+        assert_eq!(entry.get("fetch_rounds").and_then(Value::as_u64), Some(0));
+        assert!(
+            entry.get("last_error").is_none(),
+            "the stale fetch wrote the re-added magnet's progress"
+        );
+
+        assert!(
+            registry
+                .complete_magnet(&info_hash, stale, &bytes)
+                .unwrap()
+                .is_none(),
+            "the stale fetch completed the re-added magnet"
+        );
+        assert_eq!(registry.count(), 0);
+        assert_eq!(registry.pending_hashes(), vec![info_hash]);
+
+        let job = registry
+            .complete_magnet(&info_hash, current, &bytes)
+            .unwrap()
+            .expect("the current fetch owns the magnet");
+        let scanned = job.run();
+        registry.finish_scan(&job, scanned).unwrap();
+        assert_eq!(registry.count(), 1);
+        assert!(registry.pending_hashes().is_empty());
+    }
+
+    #[test]
     fn a_failed_promotion_leaves_the_magnet_recoverable() {
         let data = TempDir::new("promote-fail");
         let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
@@ -2141,10 +2417,11 @@ mod tests {
             .expect("add magnet");
         let magnet_path = data.0.join(format!("state/{}.magnet", hex(&info_hash)));
         assert!(magnet_path.is_file(), "the magnet was persisted");
+        let generation = registry.claim_fetch(&info_hash).unwrap();
 
         assert!(
             registry
-                .complete_magnet(&info_hash, b"not a torrent")
+                .complete_magnet(&info_hash, generation, b"not a torrent")
                 .is_err(),
             "rubbish must not promote"
         );
@@ -2216,8 +2493,9 @@ mod tests {
         registry
             .add_magnet(&format!("magnet:?xt=urn:btih:{}", hex(&second_hash)))
             .expect("add magnet");
+        let generation = registry.claim_fetch(&second_hash).unwrap();
         assert!(matches!(
-            registry.complete_magnet(&second_hash, &second),
+            registry.complete_magnet(&second_hash, generation, &second),
             Err(AddError::NameClash(_))
         ));
         assert_eq!(registry.pending_hashes(), vec![second_hash]);
@@ -2798,5 +3076,172 @@ mod tests {
             registry.resolve(prefix),
             Err(ResolveError::NotFound)
         ));
+    }
+
+    struct BlockedResume {
+        path: PathBuf,
+        aside: PathBuf,
+    }
+
+    impl BlockedResume {
+        fn new(data: &TempDir, info_hash: &[u8; 20]) -> Self {
+            let path = data
+                .0
+                .join("state")
+                .join(format!("{}.resume", hex(info_hash)));
+            let aside = data.0.join("saved.resume");
+            fs::rename(&path, &aside).expect("move the resume file aside");
+            fs::create_dir(&path).expect("put a directory in its place");
+            fs::write(path.join("occupied"), b"").expect("keep that directory non-empty");
+            BlockedResume { path, aside }
+        }
+
+        fn lift(self) {
+            fs::remove_dir_all(&self.path).expect("remove the blocking directory");
+            fs::rename(&self.aside, &self.path).expect("restore the resume file");
+        }
+    }
+
+    fn attach_mock_network(registry: &mut Registry<MockDialer>, net: &MockNet) {
+        registry.attach_network(
+            net.endpoint().dialer(),
+            InboundDemux::new(8),
+            *b"-CV0001-unsavedunsav",
+            quick_swarm(),
+            "unsaved-b64".to_owned(),
+        );
+    }
+
+    #[test]
+    fn a_resume_that_cannot_be_saved_leaves_the_torrent_paused() {
+        let net = MockNet::new();
+        let data = TempDir::new("resume-unsaved");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (_, bytes) = fixture("resume-unsaved");
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        attach_mock_network(&mut registry, &net);
+        registry.set_paused(&info_hash, true).expect("pause");
+
+        let blocked = BlockedResume::new(&data, &info_hash);
+        let refused = registry.set_paused(&info_hash, false);
+        blocked.lift();
+
+        assert!(matches!(refused, Err(ActionError::Io(_))), "{refused:?}");
+        assert_eq!(states(&mut registry), ["paused"]);
+        assert!(registry.torrents[&info_hash].live.is_none());
+        drop(registry);
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(states(&mut reopened), ["paused"]);
+    }
+
+    #[test]
+    fn a_pause_that_cannot_be_saved_leaves_the_torrent_running() {
+        let net = MockNet::new();
+        let data = TempDir::new("pause-unsaved");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (_, bytes) = fixture("pause-unsaved");
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        attach_mock_network(&mut registry, &net);
+        assert_eq!(states(&mut registry), ["downloading"]);
+
+        let blocked = BlockedResume::new(&data, &info_hash);
+        let refused = registry.set_paused(&info_hash, true);
+        blocked.lift();
+
+        assert!(matches!(refused, Err(ActionError::Io(_))), "{refused:?}");
+        assert_eq!(states(&mut registry), ["downloading"]);
+        assert!(registry.torrents[&info_hash].live.is_some());
+        registry.detach_network();
+        drop(registry);
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(states(&mut reopened), ["waiting-for-router"]);
+    }
+
+    #[test]
+    fn a_seed_ratio_that_cannot_be_saved_changes_neither_ratio_nor_pause() {
+        let data = TempDir::new("ratio-unsaved");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (_, bytes) = fixture("ratio-unsaved");
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        {
+            let hosted = registry.torrents.get_mut(&info_hash).expect("hosted");
+            hosted.downloaded = 1000;
+            hosted.uploaded = 5000;
+            hosted.wanted = Wanted::Paused(Why::SeedRatio);
+        }
+        registry.set_seed_ratio(&info_hash, 2000).expect("lower");
+        let ratio_and_wanted = |registry: &Registry<MockDialer>| {
+            let hosted = &registry.torrents[&info_hash];
+            (hosted.seed_ratio_milli, hosted.wanted)
+        };
+        assert_eq!(
+            ratio_and_wanted(&registry),
+            (2000, Wanted::Paused(Why::SeedRatio))
+        );
+
+        let blocked = BlockedResume::new(&data, &info_hash);
+        let refused = registry.set_seed_ratio(&info_hash, 9000);
+        blocked.lift();
+
+        assert!(matches!(refused, Err(ActionError::Io(_))), "{refused:?}");
+        assert_eq!(
+            ratio_and_wanted(&registry),
+            (2000, Wanted::Paused(Why::SeedRatio))
+        );
+        drop(registry);
+        let reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(
+            ratio_and_wanted(&reopened),
+            (2000, Wanted::Paused(Why::SeedRatio))
+        );
+    }
+
+    #[test]
+    fn priorities_that_cannot_be_saved_reach_neither_registry_nor_engine() {
+        let net = MockNet::new();
+        let data = TempDir::new("priorities-unsaved");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (content, bytes) = fixture("priorities-unsaved");
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        attach_mock_network(&mut registry, &net);
+        let engine_left = |registry: &Registry<MockDialer>| {
+            registry.torrents[&info_hash]
+                .live
+                .as_ref()
+                .expect("running")
+                .torrent
+                .bytes_left()
+        };
+        let total = u64::try_from(content.len()).unwrap();
+        assert_eq!(engine_left(&registry), total);
+
+        let blocked = BlockedResume::new(&data, &info_hash);
+        let refused = registry.set_priorities(&info_hash, vec![0]);
+        blocked.lift();
+
+        assert!(matches!(refused, Err(ActionError::Io(_))), "{refused:?}");
+        assert_eq!(registry.torrents[&info_hash].priorities, [1]);
+        assert_eq!(engine_left(&registry), total);
+        drop(registry);
+        let reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(reopened.torrents[&info_hash].priorities, [1]);
+    }
+
+    #[test]
+    fn sequential_mode_that_cannot_be_saved_stays_off() {
+        let data = TempDir::new("sequential-unsaved");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (_, bytes) = fixture("sequential-unsaved");
+        let info_hash = add_and_scan(&mut registry, &bytes);
+
+        let blocked = BlockedResume::new(&data, &info_hash);
+        let refused = registry.set_sequential(&info_hash, true);
+        blocked.lift();
+
+        assert!(matches!(refused, Err(ActionError::Io(_))), "{refused:?}");
+        assert_eq!(sequential_flag(&mut registry, &info_hash), Some(false));
+        drop(registry);
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(sequential_flag(&mut reopened, &info_hash), Some(false));
     }
 }
