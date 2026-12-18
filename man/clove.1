@@ -178,8 +178,8 @@ being repainted
 .Pq Ic watch -n 2 clove list
 does not shuffle its columns sideways when a rate gains a digit.
 .Pp
-Torrents are listed in the order they were added, which does not change as
-others are added or removed — so a row does not move out from under you while
+Torrents, and magnets still fetching metadata, are listed in the order they
+were added, which does not change as others are added or removed — so a row does not move out from under you while
 you are reading it.
 A rate of
 .Ql -
@@ -242,7 +242,10 @@ the other thing.
 A magnet is stored immediately and listed as
 .Sy fetching-metadata
 while the daemon fetches its info dictionary from peers; it becomes an
-ordinary torrent once that succeeds.
+ordinary torrent, with the settings given here, once that succeeds.
+It must name an I2P tracker
+.Pq Ql tr=http://host.i2p/... ,
+because that is where it finds those peers.
 .It Cm remove Ar torrent ... | Fl -all Op Fl -data
 Remove torrents.
 With

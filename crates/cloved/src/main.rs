@@ -445,6 +445,7 @@ fn spawn_persist_loop(daemon: &Arc<Daemon>) -> Result<(), String> {
         loop {
             std::thread::sleep(PERSIST_INTERVAL);
             lock(&daemon.registry).persist_progress();
+            retry_magnets(&daemon);
         }
     })
     .map(|_| ())
@@ -479,13 +480,7 @@ fn spawn_metadata_fetch(daemon: &Arc<Daemon>, info_hash: [u8; 20]) {
                     let completed =
                         lock(&daemon.registry).complete_magnet(&info_hash, generation, &bytes);
                     match completed {
-                        Ok(Some(job)) => {
-                            let _ = run_scan(&daemon, &job);
-                            eprintln!(
-                                "cloved: magnet {} resolved; torrent added",
-                                registry::hex(&info_hash)
-                            );
-                        }
+                        Ok(Some(job)) => scan_promoted(&daemon, &job),
                         Ok(None) => eprintln!(
                             "cloved: magnet {} was removed during the fetch; metadata discarded",
                             registry::hex(&info_hash)
@@ -510,7 +505,30 @@ fn spawn_metadata_fetch(daemon: &Arc<Daemon>, info_hash: [u8; 20]) {
             last_error: Some(format!("could not start the fetch thread: {e}")),
             ..FetchRound::default()
         };
-        lock(&daemon.registry).note_fetch_round(&info_hash, generation, 0, &round);
+        let mut registry = lock(&daemon.registry);
+        registry.note_fetch_round(&info_hash, generation, 0, &round);
+        registry.release_fetch(&info_hash, generation);
+    }
+}
+
+fn scan_promoted(daemon: &Daemon, job: &registry::ScanJob) {
+    let hash = registry::hex(job.info_hash());
+    match run_scan(daemon, job) {
+        Ok(_) => eprintln!("cloved: magnet {hash} resolved; torrent added"),
+        Err(e) => eprintln!("cloved: magnet {hash} resolved, but checking its data failed: {e}"),
+    }
+}
+
+fn retry_magnets(daemon: &Arc<Daemon>) {
+    let (jobs, fetches) = {
+        let mut registry = lock(&daemon.registry);
+        (registry.retry_promotions(), registry.unclaimed_fetches())
+    };
+    for job in jobs {
+        scan_promoted(daemon, &job);
+    }
+    for info_hash in fetches {
+        spawn_metadata_fetch(daemon, info_hash);
     }
 }
 
@@ -824,7 +842,7 @@ fn add_torrent(request: &http::ServerRequest, daemon: &Arc<Daemon>) -> Response 
     };
     if request.body.starts_with(b"magnet:") {
         let uri = String::from_utf8_lossy(&request.body).into_owned();
-        let added = lock(&daemon.registry).add_magnet(uri.trim());
+        let added = lock(&daemon.registry).add_magnet(uri.trim(), options);
         return match added {
             Ok(info_hash) => {
                 spawn_metadata_fetch(daemon, info_hash);
@@ -839,15 +857,22 @@ fn add_torrent(request: &http::ServerRequest, daemon: &Arc<Daemon>) -> Response 
                 .into_bytes();
                 Response::new(201, "application/json", body)
             }
-            Err(AddError::Magnet(e)) => error(400, &e.to_string()),
+            Err(e @ (AddError::Magnet(_) | AddError::NoTracker)) => error(400, &e.to_string()),
             Err(AddError::Duplicate) => error(409, "torrent already added"),
+            Err(e @ AddError::UnloadedState(_)) => error(409, &e.to_string()),
             Err(e) => error(500, &format!("adding magnet: {e}")),
         };
     }
     let added = lock(&daemon.registry).add_torrent(&request.body, options);
     match added {
         Ok((info_hash, job)) => {
-            let _ = run_scan(daemon, &job);
+            let scanned = job.run();
+            if let Err(e) = lock(&daemon.registry).finish_add_scan(&job, scanned) {
+                return error(
+                    500,
+                    &format!("adding torrent: checking its data on disk: {e}"),
+                );
+            }
             let body = Value::Object(vec![(
                 "info_hash".to_owned(),
                 Value::from(registry::hex(&info_hash)),
@@ -856,9 +881,13 @@ fn add_torrent(request: &http::ServerRequest, daemon: &Arc<Daemon>) -> Response 
             .into_bytes();
             Response::new(201, "application/json", body)
         }
-        Err(e @ (AddError::Parse(_) | AddError::Magnet(_))) => error(400, &e.to_string()),
+        Err(e @ (AddError::Parse(_) | AddError::Magnet(_) | AddError::NoTracker)) => {
+            error(400, &e.to_string())
+        }
         Err(AddError::Duplicate) => error(409, "torrent already added"),
-        Err(e @ AddError::NameClash(_)) => error(409, &e.to_string()),
+        Err(e @ (AddError::NameClash(_) | AddError::UnloadedState(_))) => {
+            error(409, &e.to_string())
+        }
         Err(AddError::Io(e)) => error(500, &format!("adding torrent: {e}")),
     }
 }
@@ -1054,7 +1083,7 @@ fn query_has_data(query: &str) -> bool {
 fn status_json(daemon: &Daemon) -> Vec<u8> {
     let (count, totals) = {
         let mut registry = lock(&daemon.registry);
-        let count = registry.count();
+        let count = registry.listed();
         (count, registry.totals())
     };
     Value::Object(vec![
@@ -1468,6 +1497,100 @@ mod tests {
         assert!(code == 400, "truncated body answered {code}");
     }
 
+    fn post(d: &Arc<Daemon>, target: &str, body: &[u8]) -> String {
+        let mut raw = format!(
+            "POST {target} HTTP/1.1\r\nx-clove-token: {TOKEN}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        speak(d, &raw)
+    }
+
+    fn small_torrent(name: &str) -> Vec<u8> {
+        use clove_core::bencode::{self, Value as Ben};
+        use sha1::{Digest, Sha1};
+        use std::collections::BTreeMap;
+
+        let content = b"clove api test content";
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), Ben::Bytes(name.as_bytes().to_vec()));
+        info.insert(b"piece length".to_vec(), Ben::Int(16 * 1024));
+        info.insert(
+            b"pieces".to_vec(),
+            Ben::Bytes(Sha1::digest(content).to_vec()),
+        );
+        info.insert(
+            b"length".to_vec(),
+            Ben::Int(i64::try_from(content.len()).expect("fits")),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), Ben::Dict(info));
+        bencode::encode(&Ben::Dict(root))
+    }
+
+    #[test]
+    fn status_counts_every_listed_entry_including_pending_magnets() {
+        let dir = TempDir::new("status-count");
+        let d = daemon(&dir);
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&tr=http://tracker.i2p/announce",
+            "ab".repeat(20)
+        );
+        assert_eq!(status_of(&post(&d, "/v1/torrents", magnet.as_bytes())), 201);
+        let status = speak(&d, &get("/v1/status", Some(TOKEN)));
+        assert!(status.contains("\"torrents\":1,"), "{status}");
+    }
+
+    #[test]
+    fn a_magnet_without_a_usable_tracker_is_a_bad_request() {
+        let dir = TempDir::new("magnet-no-tracker");
+        let d = daemon(&dir);
+        let magnet = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+        let reply = post(&d, "/v1/torrents", magnet.as_bytes());
+        assert_eq!(status_of(&reply), 400, "{reply}");
+        assert!(reply.contains("no usable I2P tracker"), "{reply}");
+        assert_eq!(lock(&d.registry).listed(), 0);
+    }
+
+    #[test]
+    fn a_magnet_keeps_the_add_options_it_was_given() {
+        let dir = TempDir::new("magnet-options");
+        let d = daemon(&dir);
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&tr=http://tracker.i2p/announce",
+            "ab".repeat(20)
+        );
+        let reply = post(&d, "/v1/torrents?paused=1&sequential=1", magnet.as_bytes());
+        assert_eq!(status_of(&reply), 201, "{reply}");
+        let saved = std::fs::read(
+            dir.0
+                .join(format!("state/{}.magnet-options", "ab".repeat(20))),
+        )
+        .expect("options saved");
+        assert_eq!(saved, b"d6:pausedi1e10:sequentiali1e7:versioni1ee");
+    }
+
+    #[test]
+    fn an_add_whose_data_cannot_be_checked_fails_and_lists_nothing() {
+        let dir = TempDir::new("add-unscannable");
+        let d = daemon(&dir);
+        let blocked = dir.0.join("downloads/unscannable/inside");
+        std::fs::create_dir_all(&blocked).expect("block the file path");
+        let reply = post(&d, "/v1/torrents", &small_torrent("unscannable"));
+        assert_eq!(status_of(&reply), 500, "{reply}");
+        assert!(reply.contains("checking its data on disk"), "{reply}");
+        assert_eq!(lock(&d.registry).listed(), 0);
+
+        std::fs::remove_dir_all(dir.0.join("downloads/unscannable")).expect("unblock");
+        let reply = post(&d, "/v1/torrents", &small_torrent("unscannable"));
+        assert_eq!(
+            status_of(&reply),
+            201,
+            "the same add works once fixed: {reply}"
+        );
+    }
+
     #[test]
     fn garbage_bodies_do_not_become_torrents() {
         let dir = TempDir::new("garbage-add");
@@ -1566,9 +1689,11 @@ mod tests {
         root.insert(b"info".to_vec(), Ben::Dict(info));
         let bytes = bencode::encode(&Ben::Dict(root));
 
-        let (info_hash, job) = lock(&d.registry)
-            .add_torrent(&bytes, registry::AddOptions::default())
-            .expect("add");
+        let paused = registry::AddOptions {
+            paused: true,
+            sequential: false,
+        };
+        let (info_hash, job) = lock(&d.registry).add_torrent(&bytes, paused).expect("add");
         let downloads = dir.0.join("downloads/scan-lock");
         std::fs::write(&downloads, &content).expect("write the data");
         let published = run_scan(&d, &job).expect("first scan");

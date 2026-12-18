@@ -18,14 +18,23 @@ Under the data directory (`data_dir`, default `$XDG_DATA_HOME/clove`):
 
 ```
 <data_dir>/
-├── token                       API token (32 random bytes, hex, mode 0600)
-├── destination.key             the client's I2P private key blob, mode 0600
+├── token                         API token (32 random bytes, hex, mode 0600)
+├── destination.key               the client's I2P private key blob, mode 0600
+├── lock                          instance lock (runtime only)
 ├── state/
-│   ├── <info-hash>.torrent     the exact .torrent bytes, verbatim
-│   └── <info-hash>.resume      resume data (bencode, see below)
+│   ├── <info-hash>.torrent       the exact .torrent bytes, verbatim
+│   ├── <info-hash>.resume        resume data (bencode, see below)
+│   ├── <info-hash>.magnet        pending magnet: the URI as added
+│   └── <info-hash>.magnet-options  pending magnet's add options (bencode)
 └── downloads/
-    └── <name>/…                the torrent's files
+    └── <name>/…                  the torrent's files
 ```
+
+Restore needs `state/` (all four kinds), `downloads/`, `token` and
+`destination.key`. `lock` is runtime bookkeeping: empty, held with `flock(2)`
+while a daemon runs so a second one on same `data_dir` refuses to start. Lock
+released by kernel on exit; stale file harmless. Never back it up, never needs
+deleting.
 
 `destination.key` is the client's identity (Q4): SAM's own base64
 `DESTINATION=` blob, which is the private crypto and signing keys with the
@@ -36,9 +45,43 @@ Absent under `ephemeral yes`. **Treat it as a secret**: anyone holding it can
 be you on the network. Deleting it costs your standing in every swarm and
 nothing else — the next start simply comes back as a new peer.
 
+Adding a `.torrent`: `.resume` written after the first scan of existing data,
+then `.torrent` last. `.torrent` is the commit point: a pair only loads once
+both exist, so an add that failed or crashed mid-scan never comes back on
+restart. A magnet's promotion writes both at once (its `.magnet` is gone after).
+A `.torrent` that did not load (newer or damaged `.resume`) blocks adding or
+promoting the same hash, so a re-add never overwrites or deletes state an
+upgrade could still read.
+
 `<info-hash>` is the 40-character lowercase hex of the torrent's info-hash.
 The `.torrent` is stored byte-for-byte so the info dictionary (and thus the
 info-hash) is preserved exactly; clove never re-encodes it.
+
+## Pending magnet (`<info-hash>.magnet`, `<info-hash>.magnet-options`)
+
+Magnet added, info dictionary not yet fetched. `.magnet` holds the URI exactly
+as added (UTF-8 text). Loaded on start; a `.magnet` beside a `.torrent` for the
+same hash is a leftover from an interrupted promotion and is deleted. File's
+modification time is the add time for list order (no separate field: older
+clove wrote only the URI).
+
+`.magnet-options` written before `.magnet` on add, so options exist whenever
+the magnet does. Bencoded dictionary, unknown keys refused; a flag absent
+reads as `0`:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `version` | int | `1`. Any other value refused. |
+| `paused` | int | `1`: torrent starts paused once metadata arrives. |
+| `sequential` | int | `1`: torrent picks pieces in file order once metadata arrives. |
+
+Absent (magnet saved by older clove): both `0`. Unreadable or refused: magnet
+skipped this run, both files left untouched.
+
+Promotion: metadata arrives → `.torrent` and `.resume` written (carrying the
+options and the add time) → `.magnet`, then `.magnet-options`, deleted.
+Removing a pending magnet deletes both. Older clove ignores
+`.magnet-options`: downgrade keeps pending magnets, loses their options.
 
 ## Resume file (`<info-hash>.resume`)
 
