@@ -50,6 +50,7 @@ expect_status() {
 }
 
 DEAD_SAM_PORT=1
+paused_json='"state":"paused"'
 
 start_daemon() {
     printf 'sam_address 127.0.0.1:%s\n' "$DEAD_SAM_PORT" > "$work/smoke.conf"
@@ -237,7 +238,7 @@ expect_contains "$(run show "$info_hash")" "down_rate" "detail carries rates"
 
 echo "smoke: a torrent answers to its listing position"
 run pause 1 >/dev/null || fail "pause by listing position failed"
-expect_contains "$(run show 1 --json)" '"state":"paused"' "show by position"
+expect_contains "$(run show 1 --json)" "$paused_json" "show by position"
 run resume 1 >/dev/null || fail "resume by position failed"
 set +e
 out=$(run pause 99 2>&1)
@@ -252,7 +253,7 @@ set -e
 expect_status "$code" 1 "a bulk command with one missing position"
 expect_contains "$out" "paused $info_hash" "the position that was found is still acted on"
 expect_contains "$out" "1 of 2 failed" "the missing position counts as a failure"
-expect_contains "$(run show 1 --json)" '"state":"paused"' "paused despite the missing position"
+expect_contains "$(run show 1 --json)" "$paused_json" "paused despite the missing position"
 run resume 1 >/dev/null || fail "resume after the partial pause failed"
 
 echo "smoke: seed-ratio confirms what the daemon stored"
@@ -272,8 +273,8 @@ second_hash=$(printf '%s' "$second" | awk '{print $2}')
 [ -n "$second_hash" ] || fail "second add printed no info-hash: $second"
 
 run pause "$info_hash" "$second_hash" >/dev/null || fail "pause of two torrents failed"
-expect_contains "$(run show "$info_hash" --json)" '"state":"paused"' "first paused"
-expect_contains "$(run show "$second_hash" --json)" '"state":"paused"' "second paused"
+expect_contains "$(run show "$info_hash" --json)" "$paused_json" "first paused"
+expect_contains "$(run show "$second_hash" --json)" "$paused_json" "second paused"
 run resume "$info_hash" "$second_hash" >/dev/null || fail "resume of two torrents failed"
 
 set +e
@@ -305,7 +306,7 @@ echo "smoke: add --paused and --sequential apply at add time"
 flagged=$(run add --paused --sequential "$work/second.torrent") || fail "add with flags failed"
 flagged_hash=$(printf '%s' "$flagged" | awk '{print $2}')
 [ -n "$flagged_hash" ] || fail "flagged add printed no info-hash: $flagged"
-expect_contains "$(run show "$flagged_hash" --json)" '"state":"paused"' "added paused"
+expect_contains "$(run show "$flagged_hash" --json)" "$paused_json" "added paused"
 expect_contains "$(run show "$flagged_hash" --json)" '"sequential":true' "added sequential"
 run remove "$flagged_hash" >/dev/null || fail "removing the flagged torrent"
 
@@ -406,7 +407,9 @@ mkdir -p "$comp_dir"
 : >"$comp_dir/two words.torrent"
 "$clove" completions bash >"$work/clove.bash" || fail "completions bash failed"
 complete_add() {
-    (cd "$comp_dir" && bash -c '. "$1"; COMP_WORDS=(clove add "$2"); COMP_CWORD=2; _clove; printf "%s|" "${COMPREPLY[@]}"' sh "$work/clove.bash" "$1")
+    word=$1
+    (cd "$comp_dir" && COMPLETE_WORD="$word" COMPLETE_SCRIPT="$work/clove.bash" bash -c \
+        '. "$COMPLETE_SCRIPT"; COMP_WORDS=(clove add "$COMPLETE_WORD"); COMP_CWORD=2; _clove; printf "%s|" "${COMPREPLY[@]}"')
 }
 got=$(complete_add tw)
 [ "$got" = "two words.torrent|" ] || fail "a filename with spaces completed as: $got"
