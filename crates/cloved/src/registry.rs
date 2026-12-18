@@ -206,6 +206,7 @@ struct Hosted {
     idle_since: Option<Instant>,
     scanning: bool,
     unsaved_stop: bool,
+    unpublished: Option<Vec<u8>>,
     live: Option<Live>,
 }
 
@@ -322,6 +323,12 @@ impl fmt::Display for ActionError {
             ActionError::Io(e) => write!(f, "{e}"),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publish {
+    Now,
+    AfterScan,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -714,7 +721,7 @@ where
         if self.pending.contains_key(&meta.info_hash.0) {
             return Err(AddError::Duplicate);
         }
-        self.host(meta, bytes, options, now_unix_millis())
+        self.host(meta, bytes, options, now_unix_millis(), Publish::AfterScan)
     }
 
     fn host(
@@ -723,6 +730,7 @@ where
         bytes: &[u8],
         options: AddOptions,
         added: u64,
+        publish: Publish,
     ) -> Result<([u8; 20], ScanJob), AddError> {
         let info_hash = meta.info_hash.0;
         if self.torrents.contains_key(&info_hash) {
@@ -768,14 +776,20 @@ where
             idle_since: None,
             scanning: true,
             unsaved_stop: false,
+            unpublished: None,
             live: None,
         };
-        let hex = hex(&info_hash);
-        let torrent_path = self.state_dir.join(format!("{hex}.torrent"));
-        atomic_write(&torrent_path, bytes).map_err(AddError::Io)?;
-        if let Err(e) = self.write_resume(&info_hash, &hosted) {
-            let _ = fs::remove_file(&torrent_path);
-            return Err(AddError::Io(e));
+        let mut hosted = hosted;
+        match publish {
+            Publish::Now => {
+                let torrent_path = self.state_dir.join(format!("{}.torrent", hex(&info_hash)));
+                atomic_write(&torrent_path, bytes).map_err(AddError::Io)?;
+                if let Err(e) = self.write_resume(&info_hash, &hosted) {
+                    let _ = fs::remove_file(&torrent_path);
+                    return Err(AddError::Io(e));
+                }
+            }
+            Publish::AfterScan => hosted.unpublished = Some(bytes.to_vec()),
         }
         self.torrents.insert(info_hash, hosted);
         Ok((
@@ -971,7 +985,7 @@ where
         let (options, added) = (pending.options, pending.added);
         let hosted = MetaInfo::parse(torrent_bytes)
             .map_err(AddError::Parse)
-            .and_then(|meta| self.host(meta, torrent_bytes, options, added));
+            .and_then(|meta| self.host(meta, torrent_bytes, options, added, Publish::Now));
         match hosted {
             Ok((_, job)) => {
                 self.pending.remove(info_hash);
@@ -1112,6 +1126,16 @@ where
         job: &ScanJob,
         scanned: io::Result<Bitfield>,
     ) -> Result<u32, ActionError> {
+        let count = self.record_scan(job, scanned)?;
+        self.reconcile();
+        Ok(count)
+    }
+
+    fn record_scan(
+        &mut self,
+        job: &ScanJob,
+        scanned: io::Result<Bitfield>,
+    ) -> Result<u32, ActionError> {
         let info_hash = job.info_hash;
         let Some(hosted) = self.torrents.get_mut(&info_hash) else {
             return Err(ActionError::NotFound);
@@ -1130,7 +1154,6 @@ where
         let count = hosted.have.count();
         let resume = hosted.resume(info_hash);
         write_resume_file(&self.state_dir, &info_hash, &resume).map_err(ActionError::Io)?;
-        self.reconcile();
         Ok(count)
     }
 
@@ -1139,14 +1162,32 @@ where
         job: &ScanJob,
         scanned: io::Result<Bitfield>,
     ) -> Result<u32, ActionError> {
-        let outcome = self.finish_scan(job, scanned);
-        if outcome.is_err()
-            && let Some(hosted) = self.torrents.remove(&job.info_hash)
-            && let Err(e) = self.remove_files(&job.info_hash, &hosted.meta, false)
-        {
-            eprintln!("cloved: undoing the add of {}: {e}", hex(&job.info_hash));
+        let info_hash = job.info_hash;
+        let outcome = self
+            .record_scan(job, scanned)
+            .and_then(|count| self.publish(&info_hash).map(|()| count));
+        if outcome.is_err() && self.torrents.remove(&info_hash).is_some() {
+            let resume_path = self.state_dir.join(format!("{}.resume", hex(&info_hash)));
+            if let Err(e) = remove_file_ok(&resume_path) {
+                eprintln!("cloved: undoing the add of {}: {e}", hex(&info_hash));
+            }
         }
+        self.reconcile();
         outcome
+    }
+
+    fn publish(&mut self, info_hash: &[u8; 20]) -> Result<(), ActionError> {
+        let Some(hosted) = self.torrents.get_mut(info_hash) else {
+            return Err(ActionError::NotFound);
+        };
+        let Some(bytes) = hosted.unpublished.take() else {
+            return Ok(());
+        };
+        atomic_write(
+            &self.state_dir.join(format!("{}.torrent", hex(info_hash))),
+            &bytes,
+        )
+        .map_err(ActionError::Io)
     }
 
     pub(crate) fn detail(&mut self, info_hash: &[u8; 20]) -> Option<Value> {
@@ -1391,6 +1432,7 @@ where
                 scanning: rescan,
                 meta,
                 unsaved_stop: false,
+                unpublished: None,
                 live: None,
             },
         );
@@ -1919,7 +1961,7 @@ mod tests {
             .expect("add");
         let scanned = job.run();
         registry
-            .finish_scan(&job, scanned)
+            .finish_add_scan(&job, scanned)
             .expect("publish the scan");
         info_hash
     }
@@ -2791,9 +2833,9 @@ mod tests {
         let data = TempDir::new("remove-scanning");
         let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
         let (_, bytes) = fixture("scanning-remove");
-        let (info_hash, job) = registry
-            .add_torrent(&bytes, AddOptions::default())
-            .expect("add");
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        registry.set_paused(&info_hash, true).unwrap();
+        let job = registry.begin_verify(&info_hash).expect("verify");
         assert!(
             matches!(
                 registry.remove(&info_hash, true),
@@ -3708,6 +3750,59 @@ mod tests {
         let scanned = job.run();
         registry.finish_add_scan(&job, scanned).expect("scan");
         assert_eq!(registry.count(), 1);
+    }
+
+    fn state_file(data: &TempDir, info_hash: &[u8; 20], ext: &str) -> PathBuf {
+        data.0.join(format!("state/{}.{ext}", hex(info_hash)))
+    }
+
+    fn block_atomic_write(target: &Path) -> PathBuf {
+        let tmp = PathBuf::from(format!("{}.{}.tmp", target.display(), std::process::id()));
+        fs::create_dir(&tmp).expect("put a directory where the temporary file goes");
+        fs::write(tmp.join("occupied"), b"").expect("keep that directory non-empty");
+        tmp
+    }
+
+    #[test]
+    fn an_add_is_not_loadable_until_its_first_scan_is_saved() {
+        let data = TempDir::new("add-unpublished");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let (_, bytes) = fixture("add-unpublished");
+        let (info_hash, job) = registry.add_torrent(&bytes, AddOptions::default()).unwrap();
+        assert!(!state_file(&data, &info_hash, "torrent").exists());
+        assert!(matches!(
+            registry.add_torrent(&bytes, AddOptions::default()),
+            Err(AddError::Duplicate)
+        ));
+
+        let scanned = job.run();
+        registry.finish_add_scan(&job, scanned).expect("scan");
+        drop(registry);
+        let reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(reopened.listed(), 1);
+    }
+
+    #[test]
+    fn an_add_whose_final_save_fails_stays_gone_after_a_restart() {
+        for blocked in ["resume", "torrent"] {
+            let data = TempDir::new("add-final-save");
+            let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+            let (_, bytes) = fixture("add-final-save");
+            let (info_hash, job) = registry.add_torrent(&bytes, AddOptions::default()).unwrap();
+            let block = block_atomic_write(&state_file(&data, &info_hash, blocked));
+
+            let scanned = job.run();
+            let failed = registry.finish_add_scan(&job, scanned);
+            assert!(
+                matches!(failed, Err(ActionError::Io(_))),
+                "{blocked}: {failed:?}"
+            );
+            assert_eq!(registry.listed(), 0, "{blocked}");
+            drop(registry);
+            let reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+            assert_eq!(reopened.listed(), 0, "{blocked}: the failed add came back");
+            fs::remove_dir_all(block).unwrap();
+        }
     }
 
     #[test]

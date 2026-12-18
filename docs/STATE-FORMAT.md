@@ -45,6 +45,11 @@ Absent under `ephemeral yes`. **Treat it as a secret**: anyone holding it can
 be you on the network. Deleting it costs your standing in every swarm and
 nothing else — the next start simply comes back as a new peer.
 
+Adding a `.torrent`: `.resume` written after the first scan of existing data,
+then `.torrent` last. `.torrent` is the commit point: a pair only loads once
+both exist, so an add that failed or crashed mid-scan never comes back on
+restart. A magnet's promotion writes both at once (its `.magnet` is gone after).
+
 `<info-hash>` is the 40-character lowercase hex of the torrent's info-hash.
 The `.torrent` is stored byte-for-byte so the info dictionary (and thus the
 info-hash) is preserved exactly; clove never re-encodes it.
