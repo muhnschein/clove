@@ -79,6 +79,15 @@ fn debug_check_state(state: &State) {
     }
 
     for (i, peer) in state.peers.iter().enumerate() {
+        let useful = peer
+            .has
+            .iter_present()
+            .any(|p| state.picker.wants(p) && !state.picker.has(p));
+        assert_eq!(
+            peer.we_interested, useful,
+            "peer id {}: interest disagrees with what it has that we want",
+            peer.id
+        );
         assert!(
             peer.id < state.next_id,
             "peer id {} was never issued",
@@ -114,8 +123,7 @@ struct Shared {
     raw_info: Arc<[u8]>,
     private: bool,
     state: Mutex<State>,
-    done: Mutex<bool>,
-    done_cv: Condvar,
+    progress: Condvar,
 }
 
 struct State {
@@ -368,12 +376,8 @@ impl Torrent {
                 offences: HashMap::new(),
                 max_peers: usize::MAX,
             }),
-            done: Mutex::new(false),
-            done_cv: Condvar::new(),
+            progress: Condvar::new(),
         });
-        if lock(&shared.state).picker.is_complete() {
-            *lock(&shared.done) = true;
-        }
         Arc::new(Torrent {
             shared,
             threads: Mutex::new(Vec::new()),
@@ -386,13 +390,13 @@ impl Torrent {
     }
 
     pub fn wait_complete(&self, timeout: Duration) -> bool {
-        let done = lock(&self.shared.done);
-        let (done, _) = self
+        let st = lock(&self.shared.state);
+        let (st, _) = self
             .shared
-            .done_cv
-            .wait_timeout_while(done, timeout, |d| !*d)
+            .progress
+            .wait_timeout_while(st, timeout, |st| !st.picker.is_complete())
             .unwrap_or_else(PoisonError::into_inner);
-        *done
+        st.picker.is_complete()
     }
 
     pub fn add_peers(&self, peers: &[DestHash]) {
@@ -419,15 +423,33 @@ impl Torrent {
     }
 
     pub fn set_piece_priorities(&self, per_piece: &[u8]) {
-        lock(&self.shared.state)
-            .picker
-            .set_piece_priorities(per_piece);
-        self.shared.check_done();
+        let mut out: Vec<Outgoing> = Vec::new();
+        {
+            let mut st = lock(&self.shared.state);
+            st.picker.set_piece_priorities(per_piece);
+            for idx in 0..st.peers.len() {
+                update_interest(&mut st, idx, &mut out);
+            }
+            record_sent(&mut st, &out, Instant::now());
+            self.shared.wake_if_complete(&st);
+            debug_check_state(&st);
+        }
+        self.shared.send_all(out);
     }
 
     #[must_use]
     pub fn bytes_left(&self) -> u64 {
         lock(&self.shared.state).picker.bytes_left()
+    }
+
+    #[must_use]
+    pub fn is_seed(&self) -> bool {
+        lock(&self.shared.state).picker.has_all()
+    }
+
+    #[must_use]
+    pub fn bytes_missing(&self) -> u64 {
+        lock(&self.shared.state).picker.bytes_missing()
     }
 
     pub fn sync_storage(&self) -> std::io::Result<Bitfield> {
@@ -1030,13 +1052,13 @@ impl Shared {
             }
             record_sent(&mut st, &out, now);
             evict = std::mem::take(&mut st.to_drop);
+            self.wake_if_complete(&st);
             debug_check_state(&st);
         }
         for (id, for_cause) in evict {
             self.drop_peer(id, for_cause);
         }
         self.send_all(out);
-        self.check_done();
     }
 
     fn maintain(&self) {
@@ -1317,6 +1339,7 @@ impl Shared {
                     for peer in &st.peers {
                         out.push((peer.id, peer.out.clone(), Message::Have(index)));
                     }
+                    refresh_interest_in(st, index, out);
                 }
                 Ok(false) => {
                     st.picker.reset_piece(index);
@@ -1361,16 +1384,9 @@ impl Shared {
         }
     }
 
-    fn check_done(&self) {
-        if *lock(&self.done) {
-            return;
-        }
-        if lock(&self.state).picker.is_complete() {
-            let mut done = lock(&self.done);
-            if !*done {
-                *done = true;
-                self.done_cv.notify_all();
-            }
+    fn wake_if_complete(&self, st: &State) {
+        if st.picker.is_complete() {
+            self.progress.notify_all();
         }
     }
 }
@@ -1417,7 +1433,10 @@ fn record_sent(st: &mut State, out: &[Outgoing], now: Instant) {
 
 fn update_interest(st: &mut State, idx: usize, out: &mut Vec<Outgoing>) {
     let peer = &st.peers[idx];
-    let want = peer.has.iter_present().any(|p| !st.picker.has(p));
+    let want = peer
+        .has
+        .iter_present()
+        .any(|p| st.picker.wants(p) && !st.picker.has(p));
     if want && !peer.we_interested {
         st.peers[idx].we_interested = true;
         out.push((
@@ -1435,6 +1454,14 @@ fn update_interest(st: &mut State, idx: usize, out: &mut Vec<Outgoing>) {
             st.peers[idx].out.clone(),
             Message::NotInterested,
         ));
+    }
+}
+
+fn refresh_interest_in(st: &mut State, index: u32, out: &mut Vec<Outgoing>) {
+    for idx in 0..st.peers.len() {
+        if st.peers[idx].has.has(index) {
+            update_interest(st, idx, out);
+        }
     }
 }
 
@@ -1524,7 +1551,7 @@ fn run_choker(st: &mut State, out: &mut Vec<Outgoing>) {
     }
 }
 
-const METADATA_FRAME: u32 = 16 * 1024 + 256;
+const METADATA_FRAME: u32 = 64 * 1024;
 
 const METADATA_DEADLINE: Duration = Duration::from_secs(120);
 
@@ -1533,6 +1560,20 @@ const METADATA_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const METADATA_GREETING_FRAMES: u32 = 64;
 
 const METADATA_FRAME_SLACK: u32 = 8;
+
+const METADATA_PIPELINE: usize = 16;
+
+struct MetadataRetry {
+    backoff: Duration,
+    max_backoff: Duration,
+    rounds: u32,
+}
+
+const METADATA_RETRY: MetadataRetry = MetadataRetry {
+    backoff: Duration::from_secs(1),
+    max_backoff: Duration::from_secs(8),
+    rounds: 4,
+};
 
 fn await_extension_handshake<S: std::io::Read>(
     stream: &mut S,
@@ -1558,6 +1599,84 @@ fn await_extension_handshake<S: std::io::Read>(
             };
         }
     }
+}
+
+fn fetch_metadata_pieces<S: I2pStream>(
+    stream: &mut S,
+    asm: &mut metadata::MetadataAssembler,
+    their_meta_id: u8,
+    deadline: Instant,
+    retry: &MetadataRetry,
+) -> std::io::Result<()> {
+    let invalid = |m: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, m);
+    let mut pending: std::collections::VecDeque<u32> = asm.missing().collect();
+    let mut outstanding: HashSet<u32> = HashSet::new();
+    let mut paused_until: Option<Instant> = None;
+    let mut backoff = retry.backoff;
+    let mut reject_rounds = 0u32;
+    let mut frames = METADATA_FRAME_SLACK;
+    while !asm.is_complete() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(invalid("peer did not finish serving the metadata in time"));
+        }
+        if paused_until.is_some_and(|until| now >= until) {
+            paused_until = None;
+        }
+        while paused_until.is_none() && outstanding.len() < METADATA_PIPELINE {
+            let Some(piece) = pending.pop_front() else {
+                break;
+            };
+            wire::write_message(
+                stream,
+                &Message::Extended {
+                    id: their_meta_id,
+                    payload: MetadataMessage::Request { piece }.encode(),
+                },
+            )?;
+            outstanding.insert(piece);
+            frames = frames.saturating_add(METADATA_FRAME_SLACK);
+        }
+        if outstanding.is_empty() {
+            let until = paused_until.unwrap_or(deadline).min(deadline);
+            std::thread::sleep(until.saturating_duration_since(now));
+            continue;
+        }
+        if frames == 0 {
+            return Err(invalid(
+                "peer sent frame after frame without completing the metadata",
+            ));
+        }
+        frames -= 1;
+        let body = wire::read_frame(stream, METADATA_FRAME)?;
+        let Ok(Message::Extended { id, payload }) = Message::parse(&body) else {
+            continue;
+        };
+        if id != OUR_METADATA_ID {
+            continue;
+        }
+        match MetadataMessage::parse(&payload) {
+            Ok(MetadataMessage::Data { piece, data, .. }) if outstanding.remove(&piece) => {
+                asm.add_piece(piece, &data)
+                    .map_err(|_| invalid("peer sent a malformed metadata piece"))?;
+                reject_rounds = 0;
+                backoff = retry.backoff;
+            }
+            Ok(MetadataMessage::Reject { piece }) if outstanding.remove(&piece) => {
+                pending.push_front(piece);
+                if paused_until.is_none() {
+                    reject_rounds += 1;
+                    if reject_rounds > retry.rounds {
+                        return Err(invalid("peer kept rejecting metadata pieces"));
+                    }
+                    paused_until = Some(Instant::now() + backoff);
+                    backoff = backoff.saturating_mul(2).min(retry.max_backoff);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn fetch_metadata<S: I2pStream>(
@@ -1609,47 +1728,13 @@ pub fn fetch_metadata<S: I2pStream>(
 
     let mut asm =
         metadata::MetadataAssembler::new(total_size).map_err(|_| invalid("bad metadata size"))?;
-    for piece in 0..asm.num_pieces() {
-        let req = MetadataMessage::Request { piece };
-        wire::write_message(
-            &mut stream,
-            &Message::Extended {
-                id: their_meta_id,
-                payload: req.encode(),
-            },
-        )?;
-    }
-    let mut frames = asm
-        .num_pieces()
-        .saturating_mul(METADATA_FRAME_SLACK)
-        .saturating_add(32);
-    while !asm.is_complete() {
-        if frames == 0 {
-            return Err(invalid(
-                "peer sent frame after frame without completing the metadata",
-            ));
-        }
-        frames -= 1;
-        if std::time::Instant::now() >= deadline {
-            return Err(invalid("peer did not finish serving the metadata in time"));
-        }
-        let body = wire::read_frame(&mut stream, METADATA_FRAME)?;
-        let Ok(Message::Extended { id, payload }) = Message::parse(&body) else {
-            continue;
-        };
-        if id != OUR_METADATA_ID {
-            continue;
-        }
-        match MetadataMessage::parse(&payload) {
-            Ok(MetadataMessage::Data { piece, data, .. }) => {
-                let _ = asm.add_piece(piece, &data);
-            }
-            Ok(MetadataMessage::Reject { .. }) => {
-                return Err(invalid("peer rejected a metadata piece"));
-            }
-            _ => {}
-        }
-    }
+    fetch_metadata_pieces(
+        &mut stream,
+        &mut asm,
+        their_meta_id,
+        deadline,
+        &METADATA_RETRY,
+    )?;
     let bytes = asm
         .finish(info_hash)
         .ok_or_else(|| invalid("metadata failed info-hash verification"))?;
@@ -1875,6 +1960,146 @@ mod tests {
         torrent.set_piece_priorities(&meta.piece_priorities(&[0, 0, 0]));
         assert_eq!(torrent.bytes_left(), 0);
         assert!(torrent.is_complete());
+    }
+
+    fn one_byte_torrent(tag: &str) -> (Arc<Torrent>, TempDir) {
+        let meta = real_meta(b"x");
+        let dir = TempDir::new(tag);
+        let torrent = Torrent::new(
+            &meta,
+            Arc::new(Storage::create(&meta, &dir.0, false).unwrap()),
+            &Bitfield::empty(1),
+            Mode::Sequential,
+            *b"-CV0001-onebyteonebt",
+        );
+        (torrent, dir)
+    }
+
+    fn interest_sent(rx: &Receiver<Message>) -> Vec<bool> {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                Message::Interested => Some(true),
+                Message::NotInterested => Some(false),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wait_complete_follows_a_widened_selection() {
+        let (torrent, _dir) = one_byte_torrent("wait-widen");
+        torrent.set_piece_priorities(&[0]);
+        assert!(torrent.wait_complete(Duration::ZERO));
+
+        torrent.set_piece_priorities(&[1]);
+        assert_eq!(torrent.bytes_left(), 1);
+        assert!(!torrent.is_complete());
+        assert!(
+            !torrent.wait_complete(Duration::ZERO),
+            "a wait reported success while a wanted piece is missing"
+        );
+    }
+
+    fn parked_waiter(torrent: &Arc<Torrent>) -> Receiver<bool> {
+        let (ready_tx, ready_rx) = sync_channel(1);
+        let (done_tx, done_rx) = sync_channel(1);
+        let waiter = Arc::clone(torrent);
+        std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let _ = done_tx.send(waiter.wait_complete(Duration::from_secs(60)));
+        });
+        ready_rx.recv().unwrap();
+        done_rx
+    }
+
+    #[test]
+    fn a_waiter_wakes_when_skipping_completes_the_selection() {
+        let (torrent, _dir) = one_byte_torrent("wait-skip");
+        let woken = parked_waiter(&torrent);
+        torrent.set_piece_priorities(&[0]);
+        assert_eq!(
+            woken.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the waiter was not woken by the priority change"
+        );
+    }
+
+    #[test]
+    fn a_waiter_wakes_when_the_last_piece_arrives() {
+        let (torrent, _dir) = one_byte_torrent("wait-piece");
+        let woken = parked_waiter(&torrent);
+        let (id, _rx) = seat_peer(&torrent, DestHash([1; 32]));
+        torrent.shared.on_message(id, &Message::Have(0));
+        torrent.shared.on_message(id, &Message::Unchoke);
+        torrent.shared.on_message(
+            id,
+            &Message::Piece {
+                index: 0,
+                begin: 0,
+                block: b"x".to_vec(),
+            },
+        );
+        assert_eq!(
+            woken.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the waiter was not woken by the completing piece"
+        );
+    }
+
+    #[test]
+    fn no_interest_in_a_peer_that_only_has_skipped_pieces() {
+        let (torrent, _dir) = one_byte_torrent("interest-skipped");
+        let (id, rx) = seat_peer(&torrent, DestHash([1; 32]));
+        torrent.set_piece_priorities(&[0]);
+        torrent.shared.on_message(id, &Message::Have(0));
+        assert!(!lock(&torrent.shared.state).peers[0].we_interested);
+        assert_eq!(interest_sent(&rx), Vec::<bool>::new());
+    }
+
+    #[test]
+    fn skipping_the_last_useful_piece_withdraws_interest_and_wanting_it_restores_it() {
+        let (torrent, _dir) = one_byte_torrent("interest-toggle");
+        let (id, rx) = seat_peer(&torrent, DestHash([1; 32]));
+        torrent.shared.on_message(id, &Message::Have(0));
+        assert_eq!(interest_sent(&rx), [true]);
+
+        torrent.set_piece_priorities(&[0]);
+        assert!(!lock(&torrent.shared.state).peers[0].we_interested);
+        assert_eq!(interest_sent(&rx), [false]);
+
+        torrent.set_piece_priorities(&[1]);
+        assert!(lock(&torrent.shared.state).peers[0].we_interested);
+        assert_eq!(interest_sent(&rx), [true]);
+    }
+
+    #[test]
+    fn completing_the_last_useful_piece_withdraws_interest() {
+        let (torrent, _dir) = one_byte_torrent("interest-done");
+        let (id, rx) = seat_peer(&torrent, DestHash([1; 32]));
+        torrent.shared.on_message(id, &Message::Have(0));
+        torrent.shared.on_message(id, &Message::Unchoke);
+        assert!(
+            rx.try_iter().any(|m| matches!(
+                m,
+                Message::Request(BlockRequest {
+                    index: 0,
+                    begin: 0,
+                    ..
+                })
+            )),
+            "the only piece was never requested"
+        );
+        torrent.shared.on_message(
+            id,
+            &Message::Piece {
+                index: 0,
+                begin: 0,
+                block: b"x".to_vec(),
+            },
+        );
+        assert!(torrent.have().has(0), "the piece did not verify");
+        assert!(!lock(&torrent.shared.state).peers[0].we_interested);
+        assert_eq!(interest_sent(&rx), [false]);
     }
 
     #[test]
@@ -2312,6 +2537,227 @@ mod tests {
         assert_eq!(
             hs.client.as_deref(),
             Some(format!("clove/{}", crate::VERSION).as_str())
+        );
+    }
+
+    fn meta_with_info_len(len: usize) -> MetaInfo {
+        let base = real_meta(b"x");
+        let mut info = base.raw_info[..base.raw_info.len() - 1].to_vec();
+        let mut pad = len - info.len() - b"7:padding:e".len();
+        while info.len() + b"7:padding:e".len() + pad.to_string().len() + pad > len {
+            pad -= 1;
+        }
+        info.extend_from_slice(format!("7:padding{pad}:").as_bytes());
+        info.extend(std::iter::repeat_n(b'x', pad));
+        info.push(b'e');
+        assert_eq!(info.len(), len);
+        MetaInfo::from_info_dict(&info).unwrap()
+    }
+
+    fn fetch_from_a_clove_peer(
+        meta: &MetaInfo,
+        maintenance: Option<Duration>,
+    ) -> std::io::Result<MetaInfo> {
+        let net = MockNet::new();
+        let dir = TempDir::new("meta-big");
+        let server = Torrent::new(
+            meta,
+            Arc::new(Storage::create(meta, &dir.0, false).unwrap()),
+            &Bitfield::empty(meta.pieces.len().try_into().unwrap()),
+            Mode::RarestFirst,
+            *b"-CV0001-bigmetaserve",
+        );
+        let _ticks = maintenance.map(|period| server.spawn_maintenance(period));
+        let ep_s = net.endpoint();
+        let s_dest = ep_s.dest();
+        let server_bg = Arc::clone(&server);
+        std::thread::spawn(move || {
+            if let Ok((stream, from)) = ep_s.accept() {
+                let _ = server_bg.attach(stream, from);
+            }
+        });
+        let stream = net
+            .endpoint()
+            .dialer()
+            .dial(s_dest, Duration::from_secs(5))
+            .unwrap();
+        fetch_metadata(stream, meta.info_hash.0, *b"-CV0001-clientclient")
+    }
+
+    fn meta_with_piece_count(count: u32) -> MetaInfo {
+        use crate::bencode::{Value, encode};
+        use std::collections::BTreeMap;
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"wide".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(i64::from(BLOCK_LEN)));
+        info.insert(
+            b"pieces".to_vec(),
+            Value::Bytes(vec![0; 20 * count as usize]),
+        );
+        info.insert(
+            b"length".to_vec(),
+            Value::Int(i64::from(count) * i64::from(BLOCK_LEN)),
+        );
+        MetaInfo::from_info_dict(&encode(&Value::Dict(info))).unwrap()
+    }
+
+    #[test]
+    fn metadata_arrives_after_a_bitfield_larger_than_a_metadata_piece() {
+        let meta = meta_with_piece_count(140_000);
+        let fetched = fetch_from_a_clove_peer(&meta, Some(Duration::from_millis(50))).unwrap();
+        assert_eq!(fetched.info_hash, meta.info_hash);
+    }
+
+    #[test]
+    fn a_metadata_fetch_reads_the_bitfield_of_any_torrent_its_size_cap_allows() {
+        let most_pieces = metadata::MAX_METADATA_SIZE / 20;
+        let bitfield_frame = bitfield::byte_len(u32::try_from(most_pieces).unwrap()) + 1;
+        assert!(METADATA_FRAME as usize >= bitfield_frame);
+        assert!(METADATA_FRAME as usize >= METADATA_PIECE_LEN + 256);
+    }
+
+    #[test]
+    fn metadata_filling_the_per_tick_allowance_arrives_without_a_reset() {
+        let pieces = MAX_METADATA_REQUESTS_PER_TICK as usize;
+        let meta = meta_with_info_len(pieces * METADATA_PIECE_LEN);
+        let fetched = fetch_from_a_clove_peer(&meta, None).unwrap();
+        assert_eq!(fetched.info_hash, meta.info_hash);
+    }
+
+    #[test]
+    fn metadata_past_the_per_tick_allowance_arrives_once_the_allowance_resets() {
+        let pieces = MAX_METADATA_REQUESTS_PER_TICK as usize;
+        let meta = meta_with_info_len(pieces * METADATA_PIECE_LEN + 1);
+        let fetched = fetch_from_a_clove_peer(&meta, Some(Duration::from_millis(50))).unwrap();
+        assert_eq!(fetched.info_hash, meta.info_hash);
+    }
+
+    const QUICK_RETRY: MetadataRetry = MetadataRetry {
+        backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(4),
+        rounds: 3,
+    };
+
+    fn scripted_metadata_peer(
+        net: &MockNet,
+        mut answer: impl FnMut(&mut MockStream, u32) -> bool + Send + 'static,
+    ) -> (MockStream, std::thread::JoinHandle<()>) {
+        let ep_s = net.endpoint();
+        let s_dest = ep_s.dest();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut peer, _from)) = ep_s.accept() else {
+                return;
+            };
+            while let Ok(body) = wire::read_frame(&mut peer, 1 << 20) {
+                let Ok(Message::Extended { id: 5, payload }) = Message::parse(&body) else {
+                    continue;
+                };
+                if let Ok(MetadataMessage::Request { piece }) = MetadataMessage::parse(&payload)
+                    && !answer(&mut peer, piece)
+                {
+                    return;
+                }
+            }
+        });
+        let stream = net
+            .endpoint()
+            .dialer()
+            .dial(s_dest, Duration::from_secs(5))
+            .unwrap();
+        stream.set_timeouts(Some(Duration::from_secs(10)));
+        (stream, handle)
+    }
+
+    fn send_metadata(peer: &mut MockStream, msg: &MetadataMessage) -> bool {
+        let frame = Message::Extended {
+            id: OUR_METADATA_ID,
+            payload: msg.encode(),
+        };
+        wire::write_message(peer, &frame).is_ok()
+    }
+
+    fn zero_piece(piece: u32, total: usize) -> MetadataMessage {
+        let start = piece as usize * METADATA_PIECE_LEN;
+        MetadataMessage::Data {
+            piece,
+            total_size: u32::try_from(total).unwrap(),
+            data: vec![0; (total - start).min(METADATA_PIECE_LEN)],
+        }
+    }
+
+    #[test]
+    fn a_peer_that_keeps_rejecting_metadata_is_retried_then_given_up_on() {
+        let net = MockNet::new();
+        let requests = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&requests);
+        let (mut stream, peer) = scripted_metadata_peer(&net, move |peer, piece| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            send_metadata(peer, &MetadataMessage::Reject { piece })
+        });
+        let mut asm = metadata::MetadataAssembler::new(METADATA_PIECE_LEN + 1).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let err =
+            fetch_metadata_pieces(&mut stream, &mut asm, 5, deadline, &QUICK_RETRY).unwrap_err();
+        assert_eq!(err.to_string(), "peer kept rejecting metadata pieces");
+        drop(stream);
+        peer.join().unwrap();
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2 * (QUICK_RETRY.rounds + 1),
+            "each round asks again for both pieces"
+        );
+    }
+
+    #[test]
+    fn a_peer_that_rejects_now_and_then_is_still_fetched_from() {
+        let net = MockNet::new();
+        let total = 8 * METADATA_PIECE_LEN;
+        let mut seen = 0u32;
+        let (mut stream, _peer) = scripted_metadata_peer(&net, move |peer, piece| {
+            seen += 1;
+            if seen.is_multiple_of(2) {
+                send_metadata(peer, &MetadataMessage::Reject { piece })
+            } else {
+                send_metadata(peer, &zero_piece(piece, total))
+            }
+        });
+        let mut asm = metadata::MetadataAssembler::new(total).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let lone_round = MetadataRetry {
+            rounds: 1,
+            ..QUICK_RETRY
+        };
+        fetch_metadata_pieces(&mut stream, &mut asm, 5, deadline, &lone_round).unwrap();
+        assert!(asm.is_complete());
+    }
+
+    #[test]
+    fn metadata_requests_stay_within_16_outstanding_for_a_quiet_200ms() {
+        let net = MockNet::new();
+        let total = 32 * METADATA_PIECE_LEN;
+        let (report, held) = sync_channel::<u32>(4);
+        let mut waiting: Vec<u32> = Vec::new();
+        let (mut stream, _peer) = scripted_metadata_peer(&net, move |peer, piece| {
+            waiting.push(piece);
+            if waiting.len() < 16 {
+                return true;
+            }
+            peer.set_timeouts(Some(Duration::from_millis(200)));
+            let extra = wire::read_frame(peer, 1 << 20).is_ok();
+            peer.set_timeouts(None);
+            let _ = report.send(u32::from(extra));
+            waiting
+                .drain(..)
+                .all(|p| send_metadata(peer, &zero_piece(p, total)))
+        });
+        let mut asm = metadata::MetadataAssembler::new(total).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        fetch_metadata_pieces(&mut stream, &mut asm, 5, deadline, &QUICK_RETRY).unwrap();
+        assert!(asm.is_complete());
+        let overflows: u32 = held.try_iter().sum();
+        assert_eq!(
+            overflows, 0,
+            "more requests arrived than the pipeline allows"
         );
     }
 
