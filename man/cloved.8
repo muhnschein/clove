@@ -242,6 +242,9 @@ behind.
 Per-torrent state: the original
 .Pa .torrent ,
 resume data, and pending magnet URIs.
+If this directory cannot be listed,
+.Nm
+refuses to start rather than run without the torrents it holds.
 .It Pa ~/.local/share/clove/downloads/
 Downloaded files.
 .It Pa $XDG_RUNTIME_DIR/clove.sock
