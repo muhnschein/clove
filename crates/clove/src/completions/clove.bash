@@ -7,7 +7,10 @@ _clove() {
         return 0
     fi
     case "${COMP_WORDS[1]}" in
-        add) COMPREPLY=( $(compgen -f -W "--paused --sequential" -- "${cur}") ) ;;
+        add)
+            compopt -o filenames 2>/dev/null
+            mapfile -t COMPREPLY < <(compgen -f -W "--paused --sequential" -- "${cur}")
+            ;;
         completions) COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") ) ;;
         sequential) [ "${COMP_CWORD}" -eq 3 ] && COMPREPLY=( $(compgen -W "on off" -- "${cur}") ) ;;
         remove) COMPREPLY=( $(compgen -W "--all --data" -- "${cur}") ) ;;
