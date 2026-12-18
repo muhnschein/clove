@@ -196,14 +196,14 @@ Reference class: OpenBSD base, OpenSSH (non-portable), doas, opentracker, SQLite
 ### Code quality
 - `#![forbid(unsafe_code)]` in every crate except (if ever needed) a single documented exception with rationale — expected count: zero.
 - `clippy::pedantic` baseline with a short, committed, individually-justified exception list. rustfmt, no bespoke style.
-- Every state machine (choker, peer connection lifecycle, SAM session supervision) documented as an explicit enum with an exhaustive transition table in comments or docs — no implicit states smeared across booleans.
+- Every state machine (choker, peer connection lifecycle, SAM session supervision) documented as an explicit enum with an exhaustive transition table in docs — no implicit states smeared across booleans.
 - Errors: small hand-written error enums per module. No `anyhow` in library code; error text written for the operator reading a log at 2 a.m.
 - Panics are bugs. `unwrap`/`expect` forbidden by lint outside tests; every `expect` in test-support code states its invariant.
 
 ### Documentation
 - **Man pages are the primary user documentation**: `cloved(8)`, `clove(1)`, `clove.conf(5)`, and the HTTP API documented in a `clove-api(7)`-style page. Every page has a real EXAMPLES section. README stays short and defers to them.
 - **`PROTOCOL.i2p-bt`**: file recording our precise interpretation of the I2P BitTorrent dialect — every place the upstream spec is vague gets our observed-behavior notes and the decision we made. This doubles as our interop lab notebook and is a deliverable, not an afterthought.
-- rustdoc on every public item (`#![deny(missing_docs)]` on library crates); module-level docs explain *why*, not just *what*.
+- No comments in source, build or configuration files, including Rust doc comments and Python docstrings. Keep documentation in Markdown and manual pages. Run `make comment-lint` to check.
 
 ### Testing
 - Aspiration: **test code volume exceeds source code volume.** Tracked, not enforced by gate.

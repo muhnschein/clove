@@ -1,12 +1,3 @@
-//! The clove engine: everything between the `i2pnet` boundary below and the
-//! daemon/API above. This crate never touches a socket — peer addressing is
-//! [`i2pnet::DestHash`] only, enforced by the workspace `clippy.toml`.
-
-/// The release name everything user-facing prints: `YYYY.0M`, a counter
-/// appended for a second release in one month (SCOPE §9).
-///
-/// Written out because semver cannot spell the leading zero in `08`; the
-/// manifest carries the same release as `2026.8.0`.
 pub const VERSION: &str = "2026.08";
 
 pub mod bencode;
@@ -34,8 +25,6 @@ pub mod wire;
 mod tests {
     use super::VERSION;
 
-    /// Nothing but this connects the two spellings: a bump that touches only
-    /// `Cargo.toml` would ship a daemon reporting last month's release.
     #[test]
     fn version_matches_the_manifest() {
         let major = env!("CARGO_PKG_VERSION_MAJOR");
@@ -49,8 +38,6 @@ mod tests {
         assert_eq!(VERSION, expected);
     }
 
-    /// The scheme, not this release: `2026.8` sorts wrong, `2026.13` is not a
-    /// month.
     #[test]
     fn version_is_a_calendar_date() {
         let (year, rest) = VERSION.split_once('.').unwrap();

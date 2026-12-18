@@ -1,45 +1,23 @@
-//! BEP 10 extension protocol handshake (the `Extended` id-0 message).
-//!
-//! Shared negotiation layer for the extensions clove speaks: `i2p_pex`
-//! (peer exchange, [`crate::pex`]) and `ut_metadata` (BEP 9 metadata,
-//! [`crate::metadata`]). Each side sends an id-0 extended message whose
-//! bencoded payload carries an `m` dict mapping extension *names* to the
-//! message ids that side will listen on; you send an extension using the
-//! id the *peer* advertised for it.
-//!
-//! Pure codec — the peer connection (torrent layer) owns when to send the
-//! handshake and how to route subsequent ids.
-
 use std::collections::BTreeMap;
 
 use crate::bencode::{self, Value};
 
-/// Extension name for i2p peer exchange (R4: i2psnark is normative).
 pub const I2P_PEX: &str = "i2p_pex";
-/// Extension name for BEP 9 metadata exchange.
 pub const UT_METADATA: &str = "ut_metadata";
 
-/// A parsed (or to-be-sent) extension handshake.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Handshake {
-    /// Extension name -> the message id the sender listens on for it.
     pub ids: BTreeMap<String, u8>,
-    /// Total size of the info dictionary, advertised by peers that can
-    /// serve metadata (BEP 9). `None` if absent.
     pub metadata_size: Option<usize>,
-    /// The sender's client name/version (`v` key), if present.
     pub client: Option<String>,
 }
 
 impl Handshake {
-    /// The message id the peer listens on for extension `name`, if it
-    /// advertised support.
     #[must_use]
     pub fn id_for(&self, name: &str) -> Option<u8> {
         self.ids.get(name).copied()
     }
 
-    /// Encode as the payload of an id-0 extended message.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut m = BTreeMap::new();
@@ -60,21 +38,12 @@ impl Handshake {
         bencode::encode(&Value::Dict(root))
     }
 
-    /// Parse the payload of an id-0 extended message.
-    ///
-    /// # Errors
-    ///
-    /// Malformed bencode, or an `m` value that is not a dict of small
-    /// non-negative integer ids.
     pub fn parse(payload: &[u8]) -> Result<Handshake, Error> {
         let root = bencode::decode(payload).map_err(|_| Error::Malformed)?;
         let mut ids = BTreeMap::new();
-        // `m` is required by BEP 10 but tolerate its absence as "no
-        // extensions" rather than erroring — some peers send a bare dict.
         if let Some(Value::Dict(m)) = root.get(b"m") {
             for (name, value) in m {
                 let id = value.as_int().ok_or(Error::Malformed)?;
-                // id 0 means "not supported / disabled"; skip it.
                 if id == 0 {
                     continue;
                 }
@@ -96,10 +65,8 @@ impl Handshake {
     }
 }
 
-/// Why an extension handshake could not be parsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Not valid bencode, or the `m` dict was malformed.
     Malformed,
 }
 
@@ -134,7 +101,6 @@ mod tests {
 
     #[test]
     fn id_zero_means_unsupported() {
-        // A peer disabling ut_metadata by advertising id 0.
         let payload = bencode::encode(&{
             let mut m = BTreeMap::new();
             m.insert(b"ut_metadata".to_vec(), Value::Int(0));
@@ -159,7 +125,6 @@ mod tests {
     #[test]
     fn rejects_garbage_and_bad_ids() {
         assert_eq!(Handshake::parse(b"not bencode"), Err(Error::Malformed));
-        // id out of u8 range.
         let payload = bencode::encode(&{
             let mut m = BTreeMap::new();
             m.insert(b"x".to_vec(), Value::Int(9999));

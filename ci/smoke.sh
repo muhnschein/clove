@@ -1,15 +1,4 @@
 #!/bin/sh
-# End-to-end daemon smoke test (tier 1: no router required).
-#
-# Unit tests exercise modules in isolation; this drives the real binaries the
-# way an operator does — start cloved, talk to it with clove, assert what came
-# back. It exists because that is the only thing that catches whole-process
-# faults: the two registry-lock deadlocks in Phase F passed every unit test and
-# were found only by running the daemon.
-#
-# No router is needed — and, importantly, none is *used* even if one happens to
-# be running: the daemon is pointed at a loopback port nothing listens on, so
-# "waiting-for-router" is a property of the fixture rather than of the machine.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -39,8 +28,6 @@ fail() {
     exit 1
 }
 
-# Every clove call is wrapped: a hang is a bug we want reported in seconds,
-# not a CI job that runs until the platform timeout.
 run() {
     timeout 20 "$clove" "$@"
 }
@@ -62,21 +49,10 @@ expect_status() {
     [ "$got" = "$want" ] || fail "$what: expected exit $want, got $got"
 }
 
-# A loopback port nothing listens on, so the SAM connect is refused at once and
-# the daemon lands in "waiting-for-router" deterministically.
-#
-# Without this the smoke test pointed at the default SAM port and asserted
-# "waiting-for-router" — which holds only on a machine with no router. It
-# therefore failed on exactly the machines this script most wants to run on:
-# an operator's box with a live i2pd on 7656, where the daemon reports
-# "connecting" or "connected" and the assertion blows up on a working setup.
-# Tier 1 must not depend on ambient machine state.
 DEAD_SAM_PORT=1
 
 start_daemon() {
     printf 'sam_address 127.0.0.1:%s\n' "$DEAD_SAM_PORT" > "$work/smoke.conf"
-    # A previous run's socket file may still be on disk; the daemon replaces
-    # it, so waiting for the file alone would race. Wait for an answer.
     timeout 60 "$cloved" -c "$work/smoke.conf" >"$work/daemon.log" 2>&1 &
     daemon_pid=$!
     i=0
@@ -87,12 +63,6 @@ start_daemon() {
     done
 }
 
-# Wait for the daemon to report a router state, rather than sampling once.
-#
-# The daemon starts in "connecting" and only moves to "waiting-for-router"
-# after its first SAM attempt fails, so a single read races that transition
-# even against a dead port. The race is narrow, which is worse than wide: it
-# passes locally and fails on a loaded CI runner.
 expect_router_state() {
     want=$1
     i=0
@@ -113,9 +83,6 @@ stop_daemon() {
     daemon_pid=""
 }
 
-# Real single-file .torrents: 75 bytes of content, one 16 KiB piece. Two of
-# them, because a client that hosts one torrent is not the one being tested —
-# the bulk commands need a second real torrent to act on.
 python3 - "$work/demo.torrent" "$work/second.torrent" <<'PY'
 import hashlib, sys
 
@@ -137,16 +104,12 @@ PY
 echo "smoke: config check"
 timeout 20 "$cloved" -C >/dev/null || fail "cloved -C failed"
 
-# The peer ceilings are numbers, and a typo in one has to fail the start
-# rather than be discovered later as a wedged session.
 cat >"$work/limits.conf" <<EOF
 data_dir $work/limits-data
 peer_limit 80
 torrent_peer_limit 12
 EOF
 timeout 20 "$cloved" -C -c "$work/limits.conf" >/dev/null || fail "valid peer limits rejected"
-# A key that no longer exists must fail the start loudly rather than be
-# read past — the whole point of unknown keys being fatal.
 for bad in "peer_limit 0" "peer_limit lots" "torrent_peer_limit 0" \
     "watch_dir /srv/torrents/inbox" "i_know_sam_is_remote yes" \
     "max_active_downloads 3" "max_active_seeds 5"; do
@@ -163,10 +126,6 @@ start_daemon
 run status >/dev/null || fail "clove status failed"
 expect_router_state "waiting-for-router"
 
-# One data directory, one daemon. A second start on the same configuration
-# used to unlink the first's socket and bind its own, and both then persisted
-# into the same resume files. It now has to refuse, at once, saying why — and
-# leave the first daemon answering on the socket it already had.
 echo "smoke: a second daemon on the same data_dir refuses to start"
 set +e
 timeout 20 "$cloved" -c "$work/smoke.conf" >"$work/second.log" 2>&1
@@ -196,9 +155,6 @@ magnet_hash=$(printf 'ab%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
 run add "magnet:?xt=urn:btih:$magnet_hash&dn=smoke-magnet" >/dev/null || fail "magnet add failed"
 expect_contains "$(run list)" "fetching-metadata" "magnet listing"
 
-# A magnet without its metadata has no engine to act on, but it is right
-# there in the listing — so the refusal has to say that rather than claim the
-# torrent does not exist.
 set +e
 out=$(run pause "$magnet_hash" 2>&1)
 code=$?
@@ -220,10 +176,6 @@ run verify "$info_hash" >/dev/null || fail "verify failed"
 echo "smoke: priorities"
 run priorities "$info_hash" 2 >/dev/null || fail "priorities failed"
 expect_contains "$(run show "$info_hash")" "high" "priority in show"
-# Displayed and persisted is where this used to stop: the engine was never
-# told, so a file set to skip downloaded in full. Progress is the cheapest
-# observable proof it arrives — nothing wanted is nothing outstanding, and
-# this torrent holds none of its one piece.
 expect_contains "$(run show "$info_hash" --json)" '"progress":0.0' "progress before skipping"
 run priorities "$info_hash" 0 >/dev/null || fail "priorities skip failed"
 expect_contains "$(run show "$info_hash" --json)" '"progress":1.0' "skipping the only file leaves nothing outstanding"
@@ -245,25 +197,13 @@ code=$?
 set -e
 expect_status "$code" 2 "sequential with a bad setting"
 
-# `announce` has no CLI wrapper to drive any more: it is a versioned endpoint
-# and nothing else. What this used to prove — that a torrent with no engine is
-# refused rather than silently accepted — is
-# `registry::tests::announce_now_refuses_a_torrent_that_is_not_running`, which
-# also covers the rate limit and the unknown-hash case this never reached.
-
 echo "smoke: a torrent answers to a unique prefix of its hash"
-# The whole point of prefixes is not having to paste forty characters, so the
-# proof has to run a real command against a short one.
 prefix=$(printf '%s' "$info_hash" | cut -c1-6)
 run pause "$prefix" >/dev/null || fail "pause by prefix failed"
 expect_contains "$(run list)" "paused" "pause by prefix took effect"
 run resume "$prefix" >/dev/null || fail "resume by prefix failed"
 expect_contains "$(run show "$prefix")" "$info_hash" "show by prefix"
 
-# Too short, or not hex, is not a torrent reference at all, and the CLI says
-# so before it builds a request path out of it (exit 2, usage). The daemon
-# applies the same rule to whatever reaches it; a well-formed reference that
-# matches nothing is "no such torrent" from the daemon (exit 1), below.
 for bad in abc zzzz 'abcd?data=1'; do
     set +e
     run pause "$bad" >/dev/null 2>&1
@@ -272,9 +212,6 @@ for bad in abc zzzz 'abcd?data=1'; do
     expect_status "$code" 2 "pause with an unusable reference ($bad)"
 done
 
-# Both torrents share no prefix by construction (one is ab-repeated), so an
-# ambiguous case needs a second magnet that does. This is the failure the
-# feature must never have: two candidates and a choice made.
 amb_a="abcd$(printf '1%.0s' $(seq 36))"
 amb_b="abcd$(printf '2%.0s' $(seq 36))"
 run add "magnet:?xt=urn:btih:$amb_a&dn=amb-a" >/dev/null || fail "ambiguous magnet a"
@@ -289,8 +226,6 @@ run remove "$amb_a" >/dev/null || fail "removing ambiguous magnet a"
 run remove "$amb_b" >/dev/null || fail "removing ambiguous magnet b"
 
 echo "smoke: the listing is in add order and carries rates"
-# The magnet was added after the torrent, so it comes second whatever the two
-# info-hashes sort like — which is the point.
 first_row=$(run list | sed -n '4p')
 expect_contains "$first_row" "smoke.txt" "the first-added torrent lists first"
 expect_contains "$(run list)" "▼" "the listing carries a rate column"
@@ -298,7 +233,6 @@ expect_contains "$(run list | sed -n '1p')" "clove " "the listing opens with a h
 expect_contains "$(run list | sed -n '3p')" "PEERS" "the listing carries a peer column"
 expect_contains "$(run status --json)" '"down_rate"' "status carries client-wide rates"
 expect_contains "$(run status --json)" '"peer_limit"' "status reports the peer budget"
-# Nothing is moving, so every rate is a dash rather than a column of zeroes.
 expect_contains "$(run show "$info_hash")" "down_rate" "detail carries rates"
 
 echo "smoke: a torrent answers to its listing position"
@@ -322,8 +256,6 @@ expect_contains "$(run show "$info_hash" --json)" '"state":"paused"' "first paus
 expect_contains "$(run show "$second_hash" --json)" '"state":"paused"' "second paused"
 run resume "$info_hash" "$second_hash" >/dev/null || fail "resume of two torrents failed"
 
-# One failure does not abandon the rest: the unknown hash fails, the real
-# torrent is still acted on, and the command exits 1.
 set +e
 out=$(run pause "$info_hash" 0000000000000000000000000000000000000000 2>&1)
 code=$?
@@ -332,7 +264,6 @@ expect_status "$code" 1 "a partial failure exits 1"
 expect_contains "$out" "paused $info_hash" "the reachable torrent was still paused"
 expect_contains "$out" "1 of 2 failed" "the summary counts the failure"
 
-# --all reaches every torrent it can act on, whatever state they are in.
 run resume --all >/dev/null || fail "resume --all failed"
 expect_contains "$(run show "$info_hash" --json)" '"state":"waiting-for-router"' "resumed by --all"
 run remove "$second_hash" >/dev/null || fail "removing the second torrent failed"
@@ -342,7 +273,6 @@ expect_contains "$(run status)" "router" "status reports the router state"
 expect_contains "$(run status)" "torrents" "status reports a torrent count"
 expect_contains "$(run status)" "peers" "status reports peers against the budget"
 expect_contains "$(run status)" "uploaded" "status reports lifetime bytes"
-# The commands that went with the simplification must be gone, not aliased.
 for removed in top watch stats announce peer start; do
     set +e
     run "$removed" >/dev/null 2>&1
@@ -384,10 +314,6 @@ code=$?
 set -e
 expect_status "$code" 3 "unreachable daemon"
 
-# A configured data_dir/api_socket has to be honoured by *both* binaries. The
-# CLI used to parse an empty configuration, so a clove.conf that moved either
-# one left it looking for a token in a directory the daemon never used — and
-# nothing here noticed, because everything above runs on the XDG defaults.
 echo "smoke: a configured data_dir and socket are honoured end to end"
 conf_dir="$work/conf"
 mkdir -p "$conf_dir/data" "$conf_dir/run"
@@ -407,15 +333,10 @@ done
 [ -f "$conf_dir/data/token" ] || fail "the token was not created in the configured data_dir"
 expect_contains "$(timeout 5 "$clove" -c "$conf_dir/clove.conf" list)" \
     "no torrents" "list against the configured daemon"
-# Without -c the CLI looks at the default socket, which is a different daemon.
 expect_router_state "waiting-for-router"
 kill "$conf_pid" 2>/dev/null
 wait "$conf_pid" 2>/dev/null || true
 
-# `preallocate` is the one config key with a visible effect on disk, so it is
-# the one that can be checked rather than merely parsed. Without it a fresh
-# torrent's files are created empty and grow as blocks land; with it the blocks
-# are claimed from the moment the torrent is added, before any peer exists.
 echo "smoke: preallocate claims the disk up front"
 pre_dir="$work/prealloc"
 mkdir -p "$pre_dir/data" "$pre_dir/run"
@@ -445,7 +366,6 @@ until [ -f "$laid_out" ]; do
 done
 size=$(stat -c '%s' "$laid_out")
 [ "$size" = "75" ] || fail "preallocated file is $size bytes, expected the full 75"
-# Length alone is what a sparse file also has. Blocks are what was promised.
 blocks=$(stat -c '%b' "$laid_out")
 [ "$blocks" -gt 0 ] || fail "preallocated file holds no blocks; the space was not claimed"
 kill "$pre_pid" 2>/dev/null

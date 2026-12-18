@@ -1,45 +1,20 @@
-//! Magnet link parsing (BEP 9 `xt=urn:btih:` form).
-//!
-//! A magnet gives us an info-hash but no metadata; the [`crate::metadata`]
-//! exchange fetches the info dictionary from peers, and the `tr=` trackers
-//! (I2P-only, filtered like `.torrent` announce URLs) plus PEX supply peers.
-//!
-//! The btih value is accepted as 40 hex characters (v1) or 32 base32
-//! characters (both encode the same 20-byte hash). I2P's own `maggot://`
-//! links are a separate, underspecified format left open in
-//! `docs/PROTOCOL.i2p-bt` until confirmed against real examples — we do not
-//! guess at a grammar we cannot verify.
-
 use crate::bencode::{self, Value};
 use crate::http;
 use crate::metainfo::{MAX_TRACKERS, is_i2p_tracker};
 
-/// A parsed magnet link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Magnet {
-    /// The 20-byte info-hash from `xt=urn:btih:`.
     pub info_hash: [u8; 20],
-    /// The display name (`dn=`), if given.
     pub display_name: Option<String>,
-    /// I2P announce URLs (`tr=`), at most [`MAX_TRACKERS`] of them; non-I2P
-    /// trackers are dropped.
     pub trackers: Vec<String>,
-    /// How many `tr=` values were dropped: non-I2P ones, and I2P ones past
-    /// [`MAX_TRACKERS`] — the same accounting a `.torrent` keeps.
     pub skipped_trackers: usize,
 }
 
-/// Why a magnet link could not be parsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Not a `magnet:?` URI.
     NotMagnet,
-    /// No `xt=urn:btih:` parameter.
     NoInfoHash,
-    /// The btih value was not 40 hex or 32 base32 characters.
     BadInfoHash,
-    /// Two `xt=urn:btih:` parameters that name different hashes. A link is
-    /// one torrent; which of two it means is not ours to guess.
     ConflictingInfoHash,
 }
 
@@ -59,12 +34,6 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Magnet {
-    /// Parse a `magnet:?…` link.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NotMagnet`] if the scheme is wrong, [`Error::NoInfoHash`] if
-    /// there is no btih parameter, [`Error::BadInfoHash`] if it is malformed.
     pub fn parse(uri: &str) -> Result<Magnet, Error> {
         let query = uri.strip_prefix("magnet:?").ok_or(Error::NotMagnet)?;
         let mut info_hash = None;
@@ -92,8 +61,6 @@ impl Magnet {
                 }
                 "tr" => {
                     let url = String::from_utf8_lossy(&http::percent_decode(value)).into_owned();
-                    // Capped for the reason `metainfo` caps a torrent's: a
-                    // link is as much a stranger's text as a file is.
                     if is_i2p_tracker(&url) && trackers.len() < MAX_TRACKERS {
                         trackers.push(url);
                     } else {
@@ -113,7 +80,6 @@ impl Magnet {
     }
 }
 
-/// Decode a btih value: 40 hex chars or 32 base32 chars, to 20 bytes.
 fn parse_btih(value: &str) -> Result<[u8; 20], Error> {
     if value.len() == 40 {
         let mut out = [0u8; 20];
@@ -124,8 +90,6 @@ fn parse_btih(value: &str) -> Result<[u8; 20], Error> {
         }
         Ok(out)
     } else if value.len() == 32 {
-        // BitTorrent magnet base32 is uppercase RFC 4648; our decoder is
-        // lowercase, so normalize first.
         let lower = value.to_ascii_lowercase();
         let bytes = i2pnet::addr::base32_decode(&lower).ok_or(Error::BadInfoHash)?;
         bytes.try_into().map_err(|_| Error::BadInfoHash)
@@ -162,13 +126,10 @@ mod tests {
             ]
         );
         assert_eq!(m.display_name.as_deref(), Some("Some Torrent"));
-        // Only the I2P tracker survives, and the other is counted.
         assert_eq!(m.trackers, vec!["http://tracker.postman.i2p/announce"]);
         assert_eq!(m.skipped_trackers, 1);
     }
 
-    /// A link can carry as many `tr=` values as a file can carry URLs, and
-    /// each kept one costs the same lookup and announce.
     #[test]
     fn caps_kept_trackers() {
         let mut uri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_owned();
@@ -189,7 +150,6 @@ mod tests {
 
     #[test]
     fn parses_base32_infohash() {
-        // base32 of 20 zero bytes = 32 'a's (uppercase in the wild).
         let uri = format!("magnet:?xt=urn:btih:{}", "A".repeat(32));
         let m = Magnet::parse(&uri).unwrap();
         assert_eq!(m.info_hash, [0u8; 20]);
@@ -198,16 +158,13 @@ mod tests {
     #[test]
     fn hex_and_base32_agree() {
         let hex = "magnet:?xt=urn:btih:ffffffffffffffffffffffffffffffffffffffff";
-        let b32 = format!("magnet:?xt=urn:btih:{}", "7".repeat(32)); // base32 all-ones
+        let b32 = format!("magnet:?xt=urn:btih:{}", "7".repeat(32));
         let a = Magnet::parse(hex).unwrap().info_hash;
         let b = Magnet::parse(&b32).unwrap().info_hash;
         assert_eq!(a, [0xFF; 20]);
         assert_eq!(b, [0xFF; 20]);
     }
 
-    /// The last of several `xt=` used to win silently; a link naming two
-    /// torrents is refused, while the same hash spelled twice — hex and
-    /// base32 of it, say — is one torrent and fine.
     #[test]
     fn conflicting_info_hashes_are_refused() {
         let a = "0123456789abcdef0123456789abcdef01234567";
@@ -239,10 +196,6 @@ mod tests {
     }
 }
 
-/// Build `.torrent` bytes from a fetched raw info dictionary plus the
-/// magnet's tracker URLs, so a magnet add persists and reloads exactly like
-/// a file add. The info bytes are embedded verbatim (the info-hash covers
-/// them), with an `announce-list` of one tier per URL.
 #[must_use]
 pub fn torrent_bytes(raw_info: &[u8], trackers: &[String]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw_info.len() + 128);
@@ -270,7 +223,6 @@ mod torrent_bytes_tests {
 
     #[test]
     fn synthesized_torrent_parses_with_same_hash_and_trackers() {
-        // A minimal real info dict via the bencode encoder.
         use std::collections::BTreeMap;
         let mut info = BTreeMap::new();
         info.insert(b"length".to_vec(), Value::Int(16384));
@@ -285,7 +237,6 @@ mod torrent_bytes_tests {
         assert_eq!(&meta.raw_info[..], &raw_info[..]);
         assert_eq!(meta.trackers, vec![trackers.clone()]);
 
-        // Trackerless magnets synthesize too.
         let bare = torrent_bytes(&raw_info, &[]);
         let meta2 = MetaInfo::parse(&bare).unwrap();
         assert_eq!(meta2.info_hash, meta.info_hash);

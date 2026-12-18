@@ -1,5 +1,3 @@
-# On-disk resume state, possibly tampered with. Length-prefixed keys, as they
-# appear on the wire to the parser.
 "d"
 "e"
 "l"
@@ -16,16 +14,10 @@
 "8:uploaded"
 "8:verified"
 
-# A skeleton that gets past the first few required-field checks, so mutation
-# can reach the cross-field invariants (bitfield length against piece count,
-# priorities in range) rather than dying at "missing version".
 "d7:versioni1e"
 "9:info_hash20:"
 "10:num_piecesi8e"
 
-# The invariants this target asserts, driven from both sides: an info_hash
-# that is not 20 bytes, a bitfield that disagrees with num_pieces, a priority
-# outside the accepted range.
 "20:"
 "19:"
 "21:"
@@ -35,7 +27,6 @@
 "i4294967296e"
 "i18446744073709551615e"
 
-# Tracker lists are nested one level deeper than they look.
 "ll"
 "ee"
 "http://t.i2p/a"

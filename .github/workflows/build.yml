@@ -1,84 +1,93 @@
 name: Build
 
 on:
-  # `main` only: a bare `push:` beside `pull_request:` runs everything twice.
   push:
     branches:
       - main
   pull_request:
     types: [opened, synchronize, reopened]
 
-# Same rule as ci.yml: a pull request groups by branch, so a new push
-# supersedes the run in flight. Everything else falls through to `run_id`,
-# a group of one, never cancelled.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
-
-# The scan reads the tree and talks to SonarQube Cloud over SONAR_TOKEN.
-# It writes nothing back here.
 permissions:
   contents: read
 
 jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91
+        with:
+          tool: cargo-llvm-cov@0.6.16
+      - name: Test the comment policy and measure Python coverage
+        run: |
+          make comment-lint
+          mkdir -p coverage
+          python3 -m pip install --only-binary :all: coverage==7.13.4
+          python3 -m coverage run --branch --include='tools/no_comments.py' tools/no_comments_test.py
+          python3 -m coverage xml -o coverage/python.xml
+      - name: Measure Rust coverage
+        run: |
+          rustup component add llvm-tools-preview
+          cargo llvm-cov --locked --workspace --lcov --output-path coverage/lcov.info
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: error
+          retention-days: 1
+
   sonarqube:
+    needs: coverage
+    timeout-minutes: 15
     name: SonarQube
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # `secrets` is not exposed to a pull request opened from a fork, so this
-    # job cannot authenticate there: it would fail every outside contribution
-    # with a red X only a maintainer could clear. Skip it instead — the push
-    # to `main` after the merge produces the analysis.
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          # A shallow clone costs the scanner its blame data, which is what
-          # attributes an issue to a commit and drives the new-code period.
           fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: coverage
+          path: coverage
+      - name: Cache SonarQube packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.sonar/cache
+          key: ${{ runner.os }}-sonar
+          restore-keys: ${{ runner.os }}-sonar
+      - uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad
+        id: auth
       - name: SonarQube Scan
-        uses: SonarSource/sonarqube-scan-action@7006c4492b2e0ee0f816d36501671557c97f5995 # v8.1.0
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16
+        with:
+          args: >
+            -Dsonar.organization=${{ steps.auth.outputs.organization }}
+            -Dsonar.projectKey=${{ steps.auth.outputs.project-key }}
 
-  # The scan itself passing says nothing about what it read. The scanner does
-  # not fail on a file it cannot parse — it logs one WARN and analyses
-  # nothing — and on the first run three of the ten shell scripts hit that,
-  # one of them at 1:1. Zero issues from a file nobody read looks exactly
-  # like zero issues from a clean file.
-  #
-  # So this reads the scan job's own log back and hands it to
-  # ci/check-scan-coverage.sh, which knows which failures are already
-  # understood and fails on anything else. The rationale, the baseline and
-  # the matcher's self-test all live in that script.
   scan-coverage:
     name: Scan coverage
     needs: sonarqube
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
       contents: read
-      # Reading the scan job's log is the whole point of this job.
       actions: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: Fail on files the scanner could not parse
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Check for files the scanner could not parse
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
         run: |
-          set -eu
-          job=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" \
-                  --jq '.jobs[] | select(.name == "SonarQube") | .id')
-          if [ -z "$job" ]; then
-              echo "no SonarQube job in run $RUN_ID; nothing to check" >&2
-              exit 1
-          fi
-          # The per-job logs endpoint, not `gh run view --log`: this job runs
-          # inside the very run it is inspecting, and that command refuses
-          # while the run is in progress — which it always will be here.
-          gh api "repos/$REPO/actions/jobs/$job/logs" > scan.log
+          ./ci/check-scan-coverage.sh --self-test
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs"
+          job=$(gh api "$jobs" --jq '.jobs[] | select(.name == "SonarQube") | .id')
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" > scan.log
           ./ci/check-scan-coverage.sh scan.log

@@ -1,18 +1,3 @@
-//! `clove(1)` — control CLI for `cloved`.
-//!
-//! A thin client: hand-rolled arg parsing, one request per invocation over the
-//! local API (unix socket), rendering the daemon's JSON (`--json` passes it
-//! through). Commands: `status`, `list`, `show`, `add`, `remove`, `pause`,
-//! `resume`, `verify`, `priorities`, `sequential`, `seed-ratio`,
-//! `completions`.
-//!
-//! One view concept, deliberately. `list` is a one-shot table under a summary
-//! header; for a live view users will need to use `watch clove list`.
-//!
-//! A torrent is named by info-hash, by a unique prefix of one, or by its
-//! position in `list` — resolved by the daemon except for the position, which
-//! is this end's, since a position is not an identity anything may store.
-
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -23,17 +8,12 @@ use clove_core::http::{self, Request};
 use clove_core::json::{self, Value};
 use i2pnet::api;
 
-/// Cap on a response body read from the (trusted, local) daemon.
 const MAX_RESPONSE_BODY: usize = 8 * 1024 * 1024;
 
-/// How a command failed, mapped to an exit code.
 #[derive(Debug)]
 enum Fail {
-    /// Bad invocation (exit 2).
     Usage(String),
-    /// The daemon could not be reached (exit 3).
     Unreachable(String),
-    /// The daemon was reached but the operation failed (exit 1).
     Failed(String),
 }
 
@@ -83,8 +63,6 @@ fn run() -> Result<(), Fail> {
                 return Ok(());
             }
             other if command.is_none() => command = Some(other.to_owned()),
-            // After the command, collect positional operands and flags like
-            // `--data` for the subcommand to interpret.
             other => operands.push(other.to_owned()),
         }
     }
@@ -113,12 +91,8 @@ fn run() -> Result<(), Fail> {
     }
 }
 
-/// Where to find the daemon: the overrides from the command line, before the
-/// configuration they fall back to has been read.
 struct Where {
-    /// `--socket`, if given.
     socket: Option<PathBuf>,
-    /// `-c`/`--config`, if given.
     config: Option<PathBuf>,
 }
 
@@ -144,11 +118,8 @@ fn print_help() {
     println!("`clove list`; commands taking <torrent…> accept several, or --all.");
 }
 
-/// What a command calls the torrent it wants: a full info-hash or a unique
-/// prefix of one. Resolved by the daemon, not here.
 const REF_HELP: &str = "an info-hash, a unique prefix of one, or a # from `clove list`";
 
-/// Extract the single required torrent reference.
 fn one_info_hash(operands: &[String]) -> Result<&str, Fail> {
     match operands {
         [ih] => Ok(ih),
@@ -159,7 +130,6 @@ fn one_info_hash(operands: &[String]) -> Result<&str, Fail> {
     }
 }
 
-/// Split a command's operands into torrent references and the `--all` flag.
 fn parse_refs(operands: &[String]) -> Result<(Vec<String>, bool), Fail> {
     let mut refs = Vec::new();
     let mut all = false;
@@ -175,15 +145,6 @@ fn parse_refs(operands: &[String]) -> Result<(Vec<String>, bool), Fail> {
     Ok((refs, all))
 }
 
-/// The torrents a command will act on.
-///
-/// `--all` is the one case that needs a listing, and it is the CLI's job
-/// rather than a daemon-side `/v1/torrents/all` endpoint: expanding here keeps
-/// the bulk case made of the same single-torrent requests, so there is one
-/// code path on the daemon and nothing new to authorise.
-///
-/// `with_pending` says whether `--all` reaches magnets still fetching their
-/// metadata: `remove` can act on one, nothing else can.
 fn expand(
     socket: &Path,
     token: &str,
@@ -200,12 +161,6 @@ fn expand(
         for reference in refs.iter().filter(|r| !is_index(r)) {
             check_reference(reference)?;
         }
-        // A bare number is the `#` column of the listing, resolved here
-        // against the listing as it is right now. Deliberately client-side and
-        // deliberately not an identity the daemon knows: a position means
-        // something different the moment a torrent is added, so nothing may
-        // store one, and `clove list` printing the index it just used is the
-        // only honest way to offer it.
         if refs.iter().any(|r| is_index(r)) {
             return resolve_indices(socket, token, refs);
         }
@@ -223,14 +178,6 @@ fn expand(
     Ok(listed_targets(items, with_pending))
 }
 
-/// The info-hashes `--all` stands for, out of a listing.
-///
-/// A magnet still fetching its metadata is an add in progress, not yet a
-/// torrent: it has no engine to pause, verify or resume, and including it
-/// would make `resume --all` fail for the whole run because one entry was
-/// never resumable. It *can* be removed, though, and `remove --all` that left
-/// every magnet behind was not removing all. `state` is the one marker that
-/// says which it is, and using it keeps this rule out of every command.
 fn listed_targets(items: &[Value], with_pending: bool) -> Vec<String> {
     items
         .iter()
@@ -242,11 +189,8 @@ fn listed_targets(items: &[Value], with_pending: bool) -> Vec<String> {
         .collect()
 }
 
-/// Shortest hash prefix the daemon resolves; `registry::MIN_PREFIX` there.
 const MIN_PREFIX: usize = 4;
 
-/// Whether `reference` has the shape of something the daemon could resolve:
-/// four to forty lowercase hex characters.
 fn is_reference(reference: &str) -> bool {
     (MIN_PREFIX..=40).contains(&reference.len())
         && reference
@@ -254,13 +198,6 @@ fn is_reference(reference: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Refuse a torrent reference the daemon would refuse, before it is built
-/// into a request target.
-///
-/// The daemon checks the same thing, but by then the text is part of the
-/// path: `clove remove 'abcd?data=1'` reached the daemon as a removal *with*
-/// `data=1`, and no `--data` had been typed. A reference that is not one is a
-/// usage error here, where it is still just an argument.
 fn check_reference(reference: &str) -> Result<(), Fail> {
     if is_reference(reference) {
         return Ok(());
@@ -271,33 +208,14 @@ fn check_reference(reference: &str) -> Result<(), Fail> {
     )))
 }
 
-/// Longest listing position accepted as one: `999`, three digits.
-///
-/// The bound is what keeps positions and info-hashes from overlapping, and it
-/// is not arbitrary. The daemon's shortest accepted hash prefix is four
-/// characters, so **no string of one to three digits can be a torrent
-/// reference at all** — and every string of four or more is treated as one,
-/// including an all-digit hash like `0000…0000`, which is a perfectly legal
-/// info-hash and was briefly being read as position zero.
-///
-/// The cost is that a client hosting a thousand torrents cannot name the
-/// thousandth by position. It can still name it by prefix, which is the
-/// spelling that scales.
 const MAX_INDEX_DIGITS: usize = 3;
 
-/// Whether a reference is a listing position rather than a torrent reference.
-///
-/// See [`MAX_INDEX_DIGITS`] for why the two cannot collide.
 fn is_index(reference: &str) -> bool {
     !reference.is_empty()
         && reference.len() <= MAX_INDEX_DIGITS
         && reference.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Turn `#` positions into info-hashes, against one fetch of the listing.
-///
-/// One listing for the whole command, so `clove pause 1 2 3` cannot act on
-/// three different orderings.
 fn resolve_indices(socket: &Path, token: &str, refs: &[String]) -> Result<Vec<String>, Fail> {
     let listed = parse_body(&request(socket, token, "GET", "/v1/torrents", &[])?)?;
     let items = listed
@@ -328,8 +246,6 @@ fn resolve_indices(socket: &Path, token: &str, refs: &[String]) -> Result<Vec<St
     Ok(out)
 }
 
-/// [`resolve_indices`] for the commands that take exactly one torrent, so a
-/// `#` position means the same thing everywhere it can be typed.
 fn one_target(socket: &Path, token: &str, reference: &str) -> Result<String, Fail> {
     if !is_index(reference) {
         check_reference(reference)?;
@@ -341,16 +257,6 @@ fn one_target(socket: &Path, token: &str, reference: &str) -> Result<String, Fai
         .ok_or_else(|| Fail::Failed(format!("could not resolve {reference}")))
 }
 
-/// Apply `op` to every target, and report the worst thing that happened.
-///
-/// One target behaves exactly as it did before there were several — the error
-/// is the command's own, printed once by `main` — so nothing scripted against
-/// the single-torrent form changes shape.
-///
-/// Past that, each failure is printed against the torrent it belongs to and
-/// the command keeps going, because the alternative is a bulk pause that stops
-/// on the first paused torrent. An unreachable daemon is the exception: it is
-/// not a per-torrent failure, and every remaining attempt would rediscover it.
 fn for_each<F>(targets: &[String], mut op: F) -> Result<(), Fail>
 where
     F: FnMut(&str) -> Result<(), Fail>,
@@ -378,17 +284,10 @@ where
     Ok(())
 }
 
-/// The one client-wide report: is the daemon and its router alright, and what
-/// is the client doing.
 fn cmd_status(where_: &Where, json: bool) -> Result<(), Fail> {
     let (socket, token) = resolve(where_)?;
     let body = request(&socket, &token, "GET", "/v1/status", &[])?;
     if json {
-        // Deliberately the endpoint's own answer, unchanged. The state counts
-        // and lifetime totals below are an aggregation this end performs for a
-        // human; inventing a CLI-only JSON shape for them would be a second
-        // schema nobody versions. If they are ever wanted by a script they
-        // belong in `/v1/status` itself.
         println!("{}", String::from_utf8_lossy(&body).trim_end());
         return Ok(());
     }
@@ -405,14 +304,11 @@ fn cmd_list(where_: &Where, json: bool) -> Result<(), Fail> {
         println!("{}", String::from_utf8_lossy(&body).trim_end());
         return Ok(());
     }
-    // The header bar is the second request, and only on the human path: a
-    // listing worth reading answers "and how is the client overall".
     let status = parse_body(&request(&socket, &token, "GET", "/v1/status", &[])?)?;
     print!("{}", render_list(&status, &parse_body(&body)?));
     Ok(())
 }
 
-/// Compact uptime: `9s`, `5m`, `3h12m`, `2d4h`.
 fn human_duration(secs: u64) -> String {
     let (days, rest) = (secs / 86_400, secs % 86_400);
     let (hours, rest) = (rest / 3_600, rest % 3_600);
@@ -458,12 +354,7 @@ fn cmd_add(where_: &Where, operands: &[String]) -> Result<(), Fail> {
     let reply = request(&socket, &token, "POST", &path, &body)?;
     let value = parse_body(&reply)?;
     match value.get("info_hash").and_then(Value::as_str) {
-        // Always hex from this daemon, and still the daemon's text: the one
-        // place a string from the API reached the terminal unscrubbed.
         Some(info_hash) => println!("added {}", display(info_hash)),
-        // A reply we did not recognise, shown as-is so it is not lost — but
-        // scrubbed, because "as-is" here means straight from the daemon's JSON
-        // to a terminal, and that is the one thing this must not be.
         None => println!("{}", display(String::from_utf8_lossy(&reply).trim())),
     }
     Ok(())
@@ -514,8 +405,6 @@ fn cmd_show(where_: &Where, json: bool, operands: &[String]) -> Result<(), Fail>
     Ok(())
 }
 
-/// A `POST /v1/torrents/{ref}/{action}` with no body, for each target;
-/// prints `<done> <ref>`.
 fn cmd_action(where_: &Where, operands: &[String], action: &str, done: &str) -> Result<(), Fail> {
     let (refs, all) = parse_refs(operands)?;
     let (socket, token) = resolve(where_)?;
@@ -632,7 +521,6 @@ fn cmd_seed_ratio(where_: &Where, operands: &[String]) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Print a shell completion script (no daemon needed).
 fn cmd_completions(operands: &[String]) -> Result<(), Fail> {
     let shell = operands
         .first()
@@ -652,7 +540,6 @@ fn cmd_completions(operands: &[String]) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Render a torrent's detail: scalar fields, then a files table and trackers.
 fn render_detail(value: &Value) -> String {
     let mut out = String::new();
     for key in [
@@ -678,9 +565,6 @@ fn render_detail(value: &Value) -> String {
         "announces_ok",
         "announces_failed",
         "banned_peers",
-        // Last, and unwrapped: each is a sentence rather than a field, and
-        // between them they answer the questions a stopped, peerless or
-        // stalled torrent raises.
         "paused_because",
         "last_announce_error",
         "storage_error",
@@ -693,17 +577,12 @@ fn render_detail(value: &Value) -> String {
                 field.as_u64().map_or_else(|| cell(field), human_size)
             }
             "down_rate" | "up_rate" => human_rate(field.as_u64()),
-            // Thousandths on the wire, because bencode and JSON integers are
-            // exact and a ratio round-tripped through a float is not.
             "ratio" | "seed_ratio" => field.as_u64().map_or_else(
                 || cell(field),
                 |milli| {
                     if milli == 0 && key == "seed_ratio" {
                         "unlimited (follows the daemon)".to_owned()
                     } else {
-                        // Integer division, not a float: thousandths are on
-                        // the wire precisely so a ratio never round-trips
-                        // through something that can render 1.5 as 1.499.
                         format!("{}.{:03}", milli / 1000, milli % 1000)
                     }
                 },
@@ -713,9 +592,6 @@ fn render_detail(value: &Value) -> String {
                 .map_or_else(|| cell(field), |p| format!("{:.0}%", p * 100.0)),
             _ => cell(field),
         };
-        // Wide enough for the longest key printed here (`last_announce_error`),
-        // so the value column does not step right when a torrent has a
-        // problem — which is exactly when it is being read carefully.
         let _ = writeln!(out, "{key:<19}  {rendered}");
     }
     if let Some(files) = value.get("files").and_then(Value::as_array) {
@@ -748,44 +624,12 @@ fn render_detail(value: &Value) -> String {
     out
 }
 
-/// How wide a torrent name is allowed to be in a table cell before it is
-/// elided.
 const NAME_WIDTH: usize = 60;
 
-/// Make an attacker-controlled string safe to write to a terminal.
-///
-/// A `.torrent` is not trusted input. `info.name`, the file paths under it and
-/// the tracker URLs beside it are all chosen by whoever made the torrent, and
-/// `metainfo::check_component` — which refuses separators, `.`, `..` and NUL —
-/// has no opinion about `ESC`. Printed verbatim, a torrent named
-/// `"\x1b[2J\x1b[1;31m…"` clears the reader's screen and recolours it, and one
-/// named `"\x1b]0;…\x07"` retitles their terminal. `SECURITY.md` already scopes
-/// torrent names as hostile input; this is the same bytes reaching a different
-/// interpreter.
-///
-/// This belongs *here* and not in the daemon. `json::write_string` already
-/// escapes everything below `0x20` as `\u00XX`, so the API is inert and
-/// `--json` consumers were never affected. What the JSON has to keep is the
-/// torrent's actual name — sanitising there would misreport it — so the
-/// substitution happens at the one boundary where bytes become a terminal's
-/// input.
-///
-/// What is replaced, and why, is [`clove_core::text::scrub`]'s to say — the
-/// daemon scrubs its own stderr with the same function, and two copies of a
-/// security control are how one of them comes to be missing a case.
-///
-/// Everything else passes through, including the UTF-8 that makes [`align`]
-/// approximate — it counts characters, not display columns, which is unchanged
-/// here and not worth a dependency to fix.
 fn display(s: &str) -> String {
     clove_core::text::scrub(s)
 }
 
-/// [`display`], then clamp to `width` characters, marking any elision.
-///
-/// Character count rather than display width, to stay consistent with
-/// [`align`]: two functions disagreeing about how wide a string is would
-/// misalign the table in a way neither of them looks wrong doing.
 fn elide(s: &str, width: usize) -> String {
     let safe = display(s);
     if safe.chars().count() <= width {
@@ -796,10 +640,6 @@ fn elide(s: &str, width: usize) -> String {
     out
 }
 
-/// A JSON value rendered into a table cell, sanitised ([`display`]).
-///
-/// Every site that turns a daemon response into terminal output goes through
-/// this or [`elide`]; `to_line` on its own is the bug.
 fn cell(value: &Value) -> String {
     display(&value.to_line())
 }
@@ -813,25 +653,14 @@ fn priority_name(priority: u64) -> String {
     }
 }
 
-/// Parse a daemon response body as JSON.
 fn parse_body(body: &[u8]) -> Result<Value, Fail> {
     let text = std::str::from_utf8(body)
         .map_err(|_| Fail::Failed("daemon response was not UTF-8".to_owned()))?;
     json::parse(text).map_err(|e| Fail::Failed(format!("parsing response: {e}")))
 }
 
-/// Label column for [`render_status`]: two spaces of indent, the longest state
-/// name (`waiting-for-router`, eighteen), and two more before the value — so
-/// the state breakdown nests under the torrent count, and the longest label
-/// there neither pushes the value column right nor runs into it.
 const STATUS_LABEL: usize = 22;
 
-/// The whole client on one screen: the daemon, its router, and what every
-/// torrent adds up to right now.
-///
-/// `status` comes from `/v1/status`; the state breakdown and the lifetime
-/// totals are summed here from `/v1/torrents`, because they are a question
-/// about the collection rather than a field the daemon keeps.
 fn render_status(status: &Value, torrents: &Value) -> String {
     let empty: Vec<Value> = Vec::new();
     let items: &[Value] = torrents.as_array().unwrap_or(&empty);
@@ -846,21 +675,12 @@ fn render_status(status: &Value, torrents: &Value) -> String {
 
     let num = |key: &str| status.get(key).and_then(Value::as_u64).unwrap_or(0);
 
-    // Built as rows first so the blank separators are part of the report
-    // rather than something written between two halves of it. An empty label
-    // and an empty value is the blank line.
     let mut rows: Vec<(String, String)> = vec![
-        // Who is answering, whether it can reach the network, and for how
-        // long. The router line and the SAM address are the daemon's words
-        // rather than ours, so they go through the sanitiser a name does.
         ("clove".to_owned(), field_str(status, "version")),
         ("router".to_owned(), field_str(status, "router")),
         ("sam".to_owned(), field_str(status, "sam_address")),
         ("uptime".to_owned(), human_duration(num("uptime_secs"))),
     ];
-    // Omitted when the daemon does not report it, rather than rendered as the
-    // "-" a missing field gives: a dash here reads as "nothing applied", and an
-    // old daemon should not be able to say that.
     if status.get("sandbox").is_some() {
         rows.push(("sandbox".to_owned(), field_str(status, "sandbox")));
     }
@@ -881,9 +701,6 @@ fn render_status(status: &Value, torrents: &Value) -> String {
             format!("{} of {}", num("peers"), num("peer_limit")),
         ),
         (String::new(), String::new()),
-        // Lifetime rather than this session: these are the resume files'
-        // totals, and they keep their decimal — nothing repaints them, and
-        // the difference between 1.2 and 1.9 TiB is why they are read.
         ("downloaded".to_owned(), human_size(down)),
         ("uploaded".to_owned(), human_size(up)),
     ]);
@@ -899,8 +716,6 @@ fn render_status(status: &Value, torrents: &Value) -> String {
     out
 }
 
-/// The summary line above the listing: the same glance `top` used to open
-/// with, on a command that exits.
 fn list_header(status: &Value) -> String {
     let num = |key: &str| status.get(key).and_then(Value::as_u64).unwrap_or(0);
     let count = num("torrents");
@@ -917,24 +732,10 @@ fn list_header(status: &Value) -> String {
     )
 }
 
-/// Column widths for the listing, in order: `#`, `PROGRESS`, `STATE`, `SIZE`,
-/// `▼`, `▲`, `PEERS`. `NAME` is last and takes what it needs up to
-/// [`NAME_WIDTH`].
-///
-/// Fixed rather than measured from the rows, which is the point. Widths taken
-/// from the content mean every column after the one that changed steps
-/// sideways the moment a rate crosses into four digits or a torrent finishes
-/// verifying — so a listing being watched (`watch -n 2 clove list`) never
-/// holds still, and the eye has to re-find each column on every repaint. The
-/// numbers are the widest each field can render: `1023 GiB` is eight, a rate
-/// with its unit is ten, and `waiting-for-router` is eighteen.
 const LIST_WIDTHS: [usize; 7] = [3, PROGRESS_WIDTH, 18, 8, 10, 10, 7];
 
-/// The `PROGRESS` cell: the bar, a space, and the percentage right-aligned in
-/// four (`100%`).
 const PROGRESS_WIDTH: usize = BAR_CELLS + 5;
 
-/// Render the listing: a header bar, a blank line, then one row per torrent.
 fn render_list(status: &Value, torrents: &Value) -> String {
     let Some(items) = torrents.as_array() else {
         return format!("{}\n", torrents.to_line());
@@ -945,8 +746,6 @@ fn render_list(status: &Value, torrents: &Value) -> String {
         out.push_str("no torrents\n");
         return out;
     }
-    // Headers are aligned the way their column is: the numeric ones to the
-    // right, so a figure and its label share an edge.
     write_fixed(
         &mut out,
         &[
@@ -993,18 +792,12 @@ fn render_list(status: &Value, torrents: &Value) -> String {
     out
 }
 
-/// Which edge a listing cell is padded against.
 #[derive(Clone, Copy, PartialEq)]
 enum Align {
     Left,
     Right,
 }
 
-/// Write one listing row at [`LIST_WIDTHS`], two spaces between columns.
-///
-/// A cell wider than its column is printed in full rather than truncated —
-/// misaligning one row is better than silently reporting a smaller number
-/// than the daemon gave — and the last column is never padded.
 fn write_fixed(out: &mut String, cells: &[(&str, Align)]) {
     let last = cells.len().saturating_sub(1);
     for (i, (text, align)) in cells.iter().enumerate() {
@@ -1030,12 +823,6 @@ fn write_fixed(out: &mut String, cells: &[(&str, Align)]) {
     out.push('\n');
 }
 
-/// `connected/known`, the two numbers that separate "this swarm is small" from
-/// "this torrent cannot reach anyone".
-///
-/// A magnet still fetching its metadata knows peers but has no engine holding
-/// connections, so its left half is a dash rather than a zero it did not
-/// measure.
 fn peers_cell(item: &Value) -> String {
     let count = |key: &str| {
         item.get(key)
@@ -1045,19 +832,10 @@ fn peers_cell(item: &Value) -> String {
     format!("{}/{}", count("peers"), count("known_peers"))
 }
 
-/// Cells in the progress bar.
 const BAR_CELLS: usize = 10;
 
-/// Partial cells, in eighths of a cell — so the bar moves eight times per cell
-/// rather than once, and a torrent that gains a percent visibly gains it.
 const EIGHTHS: [char; 8] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
 
-/// The bar and the figure, in one column: `████▌░░░░░  45%`.
-///
-/// The two never disagree. Both round *down*, so a torrent at 99.6% shows
-/// neither a full bar nor `100%` — `100%` is reserved for a torrent that
-/// actually has every piece it asked for, which is the one thing an operator
-/// reads this column to find out.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -1069,8 +847,6 @@ fn progress_cell(progress: Option<f64>) -> String {
     let Some(fraction) = progress else {
         return "-".to_owned();
     };
-    // NaN fails both comparisons and lands on 0.0, which is the honest
-    // rendering of a number the daemon should not have sent.
     let fraction = if fraction > 1.0 {
         1.0
     } else if fraction > 0.0 {
@@ -1098,8 +874,6 @@ fn field_str(item: &Value, key: &str) -> String {
     display(item.get(key).and_then(Value::as_str).unwrap_or("-"))
 }
 
-/// Left-align columns to the widest cell (header included); the last column is
-/// not padded.
 fn align(headers: &[&str], rows: &[Vec<String>]) -> String {
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for row in rows {
@@ -1133,7 +907,6 @@ fn write_row(out: &mut String, cells: &[String], widths: &[usize]) {
     out.push('\n');
 }
 
-/// A transfer rate, or a dash when there is nothing moving.
 fn human_rate(bytes_per_sec: Option<u64>) -> String {
     match bytes_per_sec {
         Some(0) | None => "-".to_owned(),
@@ -1141,7 +914,6 @@ fn human_rate(bytes_per_sec: Option<u64>) -> String {
     }
 }
 
-/// [`human_rate`] without the decimal, for the listing and its header.
 fn whole_rate(bytes_per_sec: Option<u64>) -> String {
     match bytes_per_sec {
         Some(0) | None => "-".to_owned(),
@@ -1149,7 +921,6 @@ fn whole_rate(bytes_per_sec: Option<u64>) -> String {
     }
 }
 
-/// [`human_size`] rounded to whole units: `1 GiB`, `700 MiB`.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -1167,8 +938,6 @@ fn whole_size(bytes: u64) -> String {
         size /= 1024.0;
         unit += 1;
     }
-    // Same trap as `human_size`, one unit further along: 1023.6 MiB rounds to
-    // 1024, which is a size written in units of itself.
     if size.round() >= 1024.0 && unit < UNITS.len() - 1 {
         size /= 1024.0;
         unit += 1;
@@ -1176,7 +945,6 @@ fn whole_size(bytes: u64) -> String {
     format!("{} {}", size.round() as u64, UNITS[unit])
 }
 
-/// Human-readable byte size (powers of 1024).
 #[allow(
     clippy::cast_precision_loss,
     reason = "display only; exact precision is not required"
@@ -1192,9 +960,6 @@ fn human_size(bytes: u64) -> String {
         size /= 1024.0;
         unit += 1;
     }
-    // Rounding to one decimal can push a value back over the boundary the
-    // loop just cleared: 1048575 bytes is 1023.999 KiB, which prints as
-    // "1024.0 KiB". Step up instead of showing a size in units of itself.
     if (size * 10.0).round() >= 10_240.0 && unit < UNITS.len() - 1 {
         size /= 1024.0;
         unit += 1;
@@ -1202,19 +967,8 @@ fn human_size(bytes: u64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
-/// Resolve the API socket path and token from the same configuration the daemon
-/// uses, which is what `clove(1)` promises: an explicit `--socket` wins,
-/// otherwise `api_socket`; the token comes from `data_dir`.
-///
-/// Reading the config file is the point. Parsing an empty one instead — as this
-/// used to — means a `data_dir` or `api_socket` set in `clove.conf` is invisible
-/// here, and every command fails looking for a token in a directory the daemon
-/// does not use.
 fn resolve(where_: &Where) -> Result<(PathBuf, String), Fail> {
     let defaults = Defaults::from_env().map_err(|e| Fail::Failed(e.to_string()))?;
-    // An explicit -c must exist; the default path may simply be absent, in
-    // which case the built-in defaults are the whole configuration. Same rule
-    // as cloved, so the two agree on what "no config" means.
     let text = match &where_.config {
         Some(path) => std::fs::read_to_string(path)
             .map_err(|e| Fail::Usage(format!("reading {}: {e}", path.display())))?,
@@ -1235,8 +989,6 @@ fn resolve(where_: &Where) -> Result<(PathBuf, String), Fail> {
     Ok((socket, token))
 }
 
-/// Send one request and return the response body, mapping transport and HTTP
-/// errors to the right failure kind.
 fn request(
     socket: &Path,
     token: &str,
@@ -1258,8 +1010,6 @@ fn request(
         headers: &[("X-Clove-Token", token)],
         body,
     };
-    // Unreachable with a well-formed token and a target we built ourselves,
-    // which is exactly why it is worth refusing rather than assuming.
     let encoded = req.encode().ok_or_else(|| {
         Fail::Failed("request contains a line break; refusing to send".to_owned())
     })?;
@@ -1277,11 +1027,6 @@ fn request(
     }
     if !(200..300).contains(&response.status) {
         let detail = String::from_utf8_lossy(&response.body);
-        // Scrubbed: an error body carries torrent names — the 409 an ambiguous
-        // prefix returns lists its candidates — and this string is printed
-        // straight to a terminal by `main`. `json::write_string` escapes
-        // everything below `0x20`, so the escape sequences cannot survive the
-        // daemon's encoder, but the bidirectional overrides can and do.
         return Err(Fail::Failed(format!(
             "daemon returned {} — {}",
             response.status,
@@ -1293,16 +1038,6 @@ fn request(
 
 #[cfg(test)]
 mod tests {
-    //! Tests for the parts of the CLI that are pure: argument shapes, the
-    //! exit-code contract, and the rendering of a daemon response into the
-    //! table a human reads.
-    //!
-    //! `ci/smoke.sh` proves the commands work against a live daemon. What it
-    //! cannot see is *formatting* — a column that stops aligning, a size that
-    //! renders as `1024.0 KiB`, a missing field that prints `null` instead of
-    //! `-`. Those regress silently and are exactly what a scripted end-to-end
-    //! test looks straight past.
-
     use super::*;
 
     fn obj(fields: &[(&str, Value)]) -> Value {
@@ -1318,7 +1053,6 @@ mod tests {
     fn sizes_read_the_way_a_human_expects() {
         assert_eq!(human_size(0), "0 B");
         assert_eq!(human_size(1), "1 B");
-        // The boundary either side of the first unit change.
         assert_eq!(human_size(1023), "1023 B");
         assert_eq!(human_size(1024), "1.0 KiB");
         assert_eq!(human_size(1536), "1.5 KiB");
@@ -1326,10 +1060,7 @@ mod tests {
         assert_eq!(human_size(1024 * 1024 * 1024), "1.0 GiB");
         assert_eq!(human_size(1024u64.pow(4)), "1.0 TiB");
         assert_eq!(human_size(1024u64.pow(5)), "1.0 PiB");
-        // The unit table runs out at PiB; the value must keep growing rather
-        // than wrap or index past the end.
         assert!(human_size(u64::MAX).ends_with(" PiB"));
-        // Nothing may render as "1024.0" of a smaller unit.
         for n in [1023u64, 1024, 1025, 1024 * 1023, 1024 * 1024 - 1] {
             assert!(
                 !human_size(n).starts_with("1024."),
@@ -1355,25 +1086,14 @@ mod tests {
 
     #[test]
     fn a_torrent_name_cannot_drive_the_terminal() {
-        // The whole point: these bytes come out of a `.torrent` written by
-        // whoever wanted us to have it, and `check_component` lets every one
-        // of them through — it only refuses separators, `.`, `..` and NUL.
         let hostile = "\u{1b}[2J\u{1b}[1;31mowned\u{7}\u{9b}0;title\u{7}\u{0}end";
         let safe = display(hostile);
         for bad in ['\u{1b}', '\u{7}', '\u{9b}', '\u{0}'] {
             assert!(!safe.contains(bad), "{bad:?} survived in {safe:?}");
         }
-        // One `.` per control character, and the inert remainder of each
-        // sequence left visible rather than swallowed — an operator seeing
-        // `.[2J` in a name should be able to tell what it was trying to do.
         assert_eq!(safe, ".[2J.[1;31mowned..0;title..end");
-        // Tab and newline are controls too, and a name containing either
-        // would break the table by itself.
         assert_eq!(display("a\tb\nc\r\n"), "a.b.c..");
 
-        // Trojan-source reordering: the override characters draw nothing
-        // themselves but reverse what is printed around them, so a name can
-        // render as a different extension than the one it has.
         assert_eq!(display("safe\u{202e}gnp.exe"), "safe.gnp.exe");
         for c in [
             '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
@@ -1381,8 +1101,6 @@ mod tests {
             assert_eq!(display(&c.to_string()), ".");
         }
 
-        // What must *not* change: ordinary text, and the non-ASCII that a
-        // legitimately-named torrent is full of.
         for ok in [
             "Jeffrey Epstein House Oversight Committee Photo Release Dec 19th 2025.zip",
             "Путін — хуйло!",
@@ -1393,8 +1111,6 @@ mod tests {
             assert_eq!(display(ok), ok);
         }
 
-        // And it has to hold through the renderers an operator actually reads,
-        // not just the helper.
         let table = render_list(
             &Value::Null,
             &Value::Array(vec![obj(&[
@@ -1424,14 +1140,10 @@ mod tests {
         ]));
         assert!(!detail.contains('\u{1b}'), "{detail:?}");
 
-        // Every string the daemon hands back reaches a terminal through
-        // `field_str`, so that is the boundary worth pinning directly.
         assert_eq!(
             field_str(&obj(&[("router", Value::from("lost\u{1b}[2J"))]), "router"),
             "lost.[2J"
         );
-        // `status` and the listing's header bar print the router's last word
-        // and the SAM address, neither of which is ours either.
         let hostile_status = obj(&[
             ("router", Value::from("lost\u{1b}[2J")),
             ("version", Value::from("2026.08\u{1b}[H")),
@@ -1447,23 +1159,14 @@ mod tests {
     #[test]
     fn long_names_are_elided_rather_than_wrapping() {
         assert_eq!(elide("short", 10), "short");
-        // Exactly the limit is not elided; one past it is.
         assert_eq!(elide(&"x".repeat(10), 10), "x".repeat(10));
         let cut = elide(&"x".repeat(11), 10);
         assert_eq!(cut.chars().count(), 10);
         assert!(cut.ends_with('…'), "{cut:?}");
-        // Elision counts characters, so a multi-byte name is cut at a
-        // character boundary and not mid-codepoint.
         let wide = elide(&"é".repeat(80), NAME_WIDTH);
         assert_eq!(wide.chars().count(), NAME_WIDTH);
-        // Sanitising happens first: an elided name cannot smuggle an escape
-        // through in the part that survives.
         assert!(!elide(&format!("\u{1b}[2J{}", "x".repeat(80)), NAME_WIDTH).contains('\u{1b}'));
 
-        // A pathological name must not push the last column out of the
-        // terminal, which is what the width is for. The bound is the fixed
-        // columns plus the name's own budget — with fixed widths that is the
-        // widest a row can ever be, whatever the daemon sends.
         let fixed: usize = LIST_WIDTHS.iter().sum::<usize>() + 2 * LIST_WIDTHS.len();
         let table = render_list(
             &Value::Null,
@@ -1492,19 +1195,14 @@ mod tests {
         );
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 3, "header plus two rows");
-        // Every second column starts at the same offset — the whole contract
-        // of this function. The widest first-column cell is 9 characters, so
-        // that offset is 11 on every line including the header.
         let second_col: Vec<usize> = lines
             .iter()
             .map(|l| l.rfind("  ").expect("a column separator") + 2)
             .collect();
         assert_eq!(second_col, vec![11, 11, 11], "{out}");
-        // The last column is not padded: no trailing spaces anywhere.
         for line in &lines {
             assert_eq!(*line, line.trim_end(), "trailing padding in {line:?}");
         }
-        // A row shorter than the header must not panic or misalign the rest.
         let ragged = align(&["A", "B", "C"], &[vec!["only".to_owned()]]);
         assert_eq!(ragged.lines().count(), 2);
     }
@@ -1512,8 +1210,6 @@ mod tests {
     #[test]
     fn an_empty_list_says_so_rather_than_printing_a_bare_header() {
         let out = render_list(&Value::Null, &Value::Array(Vec::new()));
-        // The header bar still prints: "how is the client" is a question an
-        // empty listing answers as usefully as a full one.
         assert!(out.starts_with("clove "), "{out}");
         assert!(out.ends_with("no torrents\n"), "{out}");
     }
@@ -1533,42 +1229,28 @@ mod tests {
                     ("peers", Value::UInt(4)),
                     ("known_peers", Value::UInt(20)),
                 ]),
-                // A torrent whose metadata has not arrived yet: every optional
-                // field is absent and must render as a dash, not as "null".
                 obj(&[("info_hash", Value::from("ab".repeat(20)))]),
             ]),
         );
-        // The hash is `show`'s business now. A listing that carried it was
-        // spending fourteen columns on something no eye reads and no command
-        // needs typed back at it — a `#` does that job.
         assert!(!out.contains("58e2fc46a8dc"), "{out}");
         assert!(!out.contains(full), "{out}");
         assert!(!out.contains("INFO-HASH"), "{out}");
         assert!(out.contains("42%"), "{out}");
-        // Whole units in the listing, decimals kept for `show`.
         assert!(out.contains("1 GiB"), "{out}");
         assert!(!out.contains("1.4 GiB"), "{out}");
         assert!(out.contains("4/20"), "{out}");
         assert!(!out.contains("null"), "{out}");
-        // The torrent with nothing known about it renders dashes throughout,
-        // including both halves of the peer column.
         assert!(out.contains("-/-"), "{out}");
     }
 
     #[test]
     fn a_non_array_listing_does_not_pretend_to_be_a_table() {
-        // If the daemon ever answered with something unexpected, the CLI
-        // prints it rather than rendering an empty table over it.
         let out = render_list(&Value::Null, &Value::from("unexpected".to_owned()));
         assert!(out.contains("unexpected"), "{out}");
     }
 
     #[test]
     fn the_listing_holds_its_columns_still() {
-        // The whole point of fixed widths: two listings whose contents differ
-        // in every measurable way still put every column at the same offset,
-        // so a table being repainted by `watch -n 2 clove list` does not
-        // shuffle itself under the reader.
         let row = |state: &str, size: u64, rate: u64, peers: u64| {
             Value::Array(vec![obj(&[
                 ("name", Value::from("x".to_owned())),
@@ -1586,15 +1268,12 @@ mod tests {
             &Value::Null,
             &row("waiting-for-router", 1024u64.pow(4), 999 * 1024, 999),
         );
-        // Characters, not bytes: the bar and the ▼/▲ headers are multi-byte,
-        // and a byte offset would call two aligned columns different.
         let column_of = |line: &str, needle: &str| {
             let byte = line.find(needle).expect("the column");
             line[..byte].chars().count()
         };
         let name_at = |table: &str| column_of(table.lines().last().expect("a row"), "x");
         assert_eq!(name_at(&narrow), name_at(&wide), "{narrow}\n{wide}");
-        // And the header sits over the columns it names.
         let header_at =
             |table: &str| column_of(table.lines().nth(2).expect("the column head"), "NAME");
         assert_eq!(header_at(&narrow), name_at(&narrow), "{narrow}");
@@ -1603,25 +1282,18 @@ mod tests {
 
     #[test]
     fn the_progress_bar_and_its_figure_agree() {
-        // Both round down, so neither claims a torrent is finished before it
-        // is — the one thing this column is read to find out.
         assert_eq!(progress_cell(Some(0.0)), "░░░░░░░░░░   0%");
         assert_eq!(progress_cell(Some(1.0)), "██████████ 100%");
         let nearly = progress_cell(Some(0.996));
         assert!(nearly.ends_with(" 99%"), "{nearly}");
         assert!(!nearly.starts_with("██████████"), "{nearly}");
-        // Every cell is one character wide and the whole cell is fixed, so the
-        // column cannot breathe as a torrent fills.
         for step in 0..=1000 {
             let cell = progress_cell(Some(f64::from(step) / 1000.0));
             assert_eq!(cell.chars().count(), PROGRESS_WIDTH, "{step}: {cell:?}",);
         }
-        // Nothing the daemon could send may produce a bar of another width.
         for odd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 2.0] {
             assert_eq!(progress_cell(Some(odd)).chars().count(), PROGRESS_WIDTH);
         }
-        // A magnet with no progress at all is a dash, not a zero it did not
-        // measure.
         assert_eq!(progress_cell(None), "-");
     }
 
@@ -1633,8 +1305,6 @@ mod tests {
         assert_eq!(whole_size(1_500_000_000), "1 GiB");
         assert_eq!(whole_size(700 * 1024 * 1024), "700 MiB");
         assert!(whole_size(u64::MAX).ends_with(" PiB"));
-        // Nothing may render as 1024 of a smaller unit, the same trap
-        // `human_size` steps around one decimal place earlier.
         for n in [1023u64, 1024, 1024 * 1024 - 1, 1024 * 1024 * 1023 + 1] {
             assert!(
                 !whole_size(n).starts_with("1024 "),
@@ -1642,7 +1312,6 @@ mod tests {
                 whole_size(n)
             );
         }
-        // Idle still reads as nothing rather than as a zero.
         assert_eq!(whole_rate(None), "-");
         assert_eq!(whole_rate(Some(0)), "-");
         assert_eq!(whole_rate(Some(1024)), "1 KiB/s");
@@ -1650,8 +1319,6 @@ mod tests {
 
     #[test]
     fn status_answers_both_questions_at_once() {
-        // The merge: what `status` used to say about the daemon, and what
-        // `stats` used to say about the torrents, in one report.
         let status = obj(&[
             ("version", Value::from("2026.08".to_owned())),
             ("router", Value::from("connected".to_owned())),
@@ -1676,25 +1343,17 @@ mod tests {
             obj(&[("state", Value::from("seeding".to_owned()))]),
         ]);
         let out = render_status(&status, &torrents);
-        // The daemon half.
         assert!(out.contains("connected"), "{out}");
         assert!(out.contains("127.0.0.1:7656"), "{out}");
         assert!(out.contains("3h12m"), "{out}");
-        // The client half: a count, the states under it, and the lifetime
-        // totals that only exist by summing the listing.
         assert!(out.contains("torrents"), "{out}");
         assert!(out.contains("  downloading"), "{out}");
         assert!(out.contains("  seeding"), "{out}");
         assert!(out.contains("11 of 200"), "{out}");
-        // Lifetime totals keep their decimal: nothing repaints them, and the
-        // difference they carry is the reason they are read.
         assert!(out.contains("2.0 MiB"), "lifetime downloaded: {out}");
         assert!(out.contains("1.0 MiB"), "lifetime uploaded: {out}");
-        // Rates lose the decimal here too, so the two reports agree.
         assert!(out.contains("82 KiB/s"), "{out}");
         assert!(out.contains("9 KiB/s"), "{out}");
-        // Every value starts at one column, including the indented state
-        // rows, so nothing steps right for `waiting-for-router`.
         for line in out.lines().filter(|l| !l.is_empty()) {
             let at: Vec<char> = line.chars().collect();
             assert_eq!(at.get(STATUS_LABEL - 1), Some(&' '), "{line:?}");
@@ -1714,8 +1373,6 @@ mod tests {
         ]));
         assert!(out.contains("2.0 KiB"), "{out}");
         assert!(out.contains("50%"), "{out}");
-        // Sequential mode is a per-torrent setting an operator turned on; it
-        // has to be visible in the view they turn to for confirmation.
         assert!(out.contains("sequential"), "{out}");
         assert!(out.contains("true"), "{out}");
     }
@@ -1725,7 +1382,6 @@ mod tests {
         assert_eq!(priority_name(0), "skip");
         assert_eq!(priority_name(1), "normal");
         assert_eq!(priority_name(2), "high");
-        // A value the daemon should never send is shown, not swallowed.
         assert_eq!(priority_name(9), "9");
     }
 
@@ -1752,29 +1408,19 @@ mod tests {
             ("3f2a,9b1c".to_owned(), false)
         );
         assert_eq!(refs(&["--all"]).expect("all"), (String::new(), true));
-        // A flag is never mistaken for a torrent, whichever side it lands on;
-        // `expand` is what then rejects the combination.
         assert_eq!(
             refs(&["--all", "3f2a"]).expect("flag first"),
             refs(&["3f2a", "--all"]).expect("flag last")
         );
-        // An unknown option is a usage error rather than a torrent named
-        // "--dat" that the daemon would then fail to resolve.
         assert!(matches!(refs(&["--dat"]), Err(Fail::Usage(_))));
         assert!(matches!(refs(&["3f2a", "-x"]), Err(Fail::Usage(_))));
     }
 
     #[test]
     fn a_listing_position_can_never_be_an_info_hash() {
-        // Positions: one to three digits, which the daemon could not read as a
-        // reference anyway since its shortest prefix is four characters.
         for index in ["1", "2", "42", "999"] {
             assert!(is_index(index), "{index} should be a position");
         }
-        // Four or more characters is a reference, all-digit or not. This is
-        // the regression: an all-zero info-hash is legal, is 40 digits, and
-        // was being read as position zero — so `clove pause <that hash>`
-        // reported "no torrent at position 0…0" instead of "no such torrent".
         for reference in [
             &"0".repeat(40),
             &"1234".to_owned(),
@@ -1784,7 +1430,6 @@ mod tests {
         ] {
             assert!(!is_index(reference), "{reference} should be a reference");
         }
-        // And nothing else is either.
         for neither in ["", "1a", "-1", "1.0", " 1"] {
             assert!(!is_index(neither), "{neither:?} should not be a position");
         }
@@ -1792,8 +1437,6 @@ mod tests {
 
     #[test]
     fn rates_read_as_rates_and_idle_reads_as_nothing() {
-        // A listing is mostly idle torrents; a column of "0 B/s" hides the one
-        // row that is doing something.
         assert_eq!(human_rate(None), "-");
         assert_eq!(human_rate(Some(0)), "-");
         assert_eq!(human_rate(Some(1)), "1 B/s");
@@ -1803,19 +1446,14 @@ mod tests {
 
     #[test]
     fn a_bulk_command_reports_the_worst_outcome() {
-        // One target keeps the single-torrent contract exactly: the error is
-        // the command's own, so anything scripted against it is unchanged.
         let solo = vec!["a".to_owned()];
         let err = for_each(&solo, |_| Err(Fail::Failed("no such torrent".to_owned())));
         assert!(matches!(err, Err(Fail::Failed(m)) if m == "no such torrent"));
         assert!(for_each(&solo, |_| Ok(())).is_ok());
 
         let many: Vec<String> = ["a", "b", "c"].iter().map(|s| (*s).to_owned()).collect();
-        // All good is good.
         assert!(for_each(&many, |_| Ok(())).is_ok());
 
-        // A failure part-way does not stop the rest — the point of a bulk
-        // pause is that one already-paused torrent does not abandon the others.
         let mut seen = Vec::new();
         let out = for_each(&many, |t| {
             seen.push(t.to_owned());
@@ -1828,8 +1466,6 @@ mod tests {
         assert_eq!(seen, ["a", "b", "c"], "every target was attempted");
         assert!(matches!(out, Err(Fail::Failed(m)) if m == "1 of 3 failed"));
 
-        // An unreachable daemon stops immediately: it is not a per-torrent
-        // failure and the remaining attempts would each rediscover it.
         let mut tried = 0;
         let out = for_each(&many, |_| {
             tried += 1;
@@ -1842,18 +1478,13 @@ mod tests {
     #[test]
     fn expand_refuses_the_ambiguous_invocations() {
         let socket = Path::new("/nonexistent/clove.sock");
-        // No torrents and no --all is a usage error, named so the operator
-        // learns that a prefix would have done.
         let err = expand(socket, "t", &[], false, false).expect_err("nothing to act on");
         assert!(
             matches!(&err, Fail::Usage(m) if m.contains("prefix")),
             "{err:?}"
         );
-        // Mixing them is a usage error rather than a silent preference for one.
         let both = expand(socket, "t", &["3f2a".to_owned()], true, false);
         assert!(matches!(both, Err(Fail::Usage(_))));
-        // Plain references never touch the socket, which is why this passes a
-        // path that does not exist.
         assert_eq!(
             expand(
                 socket,
@@ -1867,9 +1498,6 @@ mod tests {
         );
     }
 
-    /// A reference is checked before it is built into a request path. The
-    /// regression: `remove 'abcd?data=1'` reached the daemon as a removal
-    /// with `data=1`, and nobody had typed `--data`.
     #[test]
     fn a_reference_that_is_not_one_is_refused_before_it_becomes_a_path() {
         for good in ["abcd", "3f2a", &"0".repeat(40), &"f".repeat(40), "1234"] {
@@ -1889,8 +1517,6 @@ mod tests {
             assert!(!is_reference(bad), "{bad:?} should not be a reference");
         }
 
-        // Through the two doors every command uses. Neither touches the
-        // socket for a refused reference, so a path that does not exist does.
         let socket = Path::new("/nonexistent/clove.sock");
         let err = expand(socket, "t", &["abcd?data=1".to_owned()], false, false)
             .expect_err("a query string passed as a torrent");
@@ -1906,15 +1532,12 @@ mod tests {
             one_target(socket, "t", "abcd").expect("a plain prefix"),
             "abcd"
         );
-        // A position is still a position, resolved against the listing —
-        // which here means an unreachable daemon, not a usage error.
         assert!(matches!(
             one_target(socket, "t", "1"),
             Err(Fail::Unreachable(_))
         ));
     }
 
-    /// `--all` reaches a pending magnet for `remove` and for nothing else.
     #[test]
     fn remove_all_includes_pending_magnets_and_the_other_bulk_commands_do_not() {
         let items = vec![
@@ -1946,20 +1569,14 @@ mod tests {
     #[test]
     fn a_broken_response_body_is_a_failure_not_a_panic() {
         assert!(parse_body(b"{\"ok\":true}").is_ok());
-        // Not JSON at all.
         assert!(matches!(parse_body(b"<html>"), Err(Fail::Failed(_))));
-        // Truncated mid-object.
         assert!(matches!(parse_body(b"{\"ok\":"), Err(Fail::Failed(_))));
-        // Not UTF-8.
         assert!(matches!(parse_body(&[0xFF, 0xFE]), Err(Fail::Failed(_))));
         assert!(matches!(parse_body(b""), Err(Fail::Failed(_))));
     }
 
     #[test]
     fn configuration_decides_where_the_daemon_is() {
-        // The regression this pins: `resolve` used to parse an empty config, so
-        // a data_dir or api_socket in clove.conf was invisible to the CLI and
-        // every command went looking for a token in the wrong directory.
         let dir = std::env::temp_dir().join(format!("clove-cli-conf-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let data = dir.join("state");
@@ -1988,7 +1605,6 @@ mod tests {
             "the token came from the wrong data_dir"
         );
 
-        // --socket still wins over the file, and only over the socket.
         let override_ = Where {
             socket: Some(PathBuf::from("/tmp/other.sock")),
             config: Some(conf.clone()),
@@ -1997,8 +1613,6 @@ mod tests {
         assert_eq!(socket, PathBuf::from("/tmp/other.sock"));
         assert_eq!(token, "a".repeat(64));
 
-        // A -c path that does not exist is a usage error, not a silent fallback
-        // to the defaults — the same rule cloved follows.
         let missing = Where {
             socket: None,
             config: Some(dir.join("nope.conf")),
@@ -2010,9 +1624,6 @@ mod tests {
 
     #[test]
     fn exit_codes_are_distinct_and_documented() {
-        // clove(1) promises 0 ok, 1 failed, 2 usage, 3 unreachable. A script
-        // that distinguishes "daemon is down" from "you asked for something
-        // that does not exist" depends on these not drifting.
         let code = |f: &Fail| match f {
             Fail::Failed(_) => 1u8,
             Fail::Usage(_) => 2,

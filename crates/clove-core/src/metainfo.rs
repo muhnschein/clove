@@ -1,10 +1,3 @@
-//! .torrent metainfo parsing (BEP 3, BEP 12) for the I2P dialect.
-//!
-//! Announce URLs that are not I2P are counted and dropped at parse time —
-//! never resolved, never stored, never logged beyond the skip count
-//! (SCOPE §3). Path components are validated here so nothing downstream
-//! has to reason about `..`, separators, or NUL bytes.
-
 use std::fmt;
 use std::sync::Arc;
 
@@ -12,12 +5,10 @@ use sha1::{Digest, Sha1};
 
 use crate::bencode::{self, Value};
 
-/// SHA-1 of the raw bencoded `info` dictionary — the torrent's identity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct InfoHash(pub [u8; 20]);
 
 impl fmt::Display for InfoHash {
-    /// Lowercase hex, as used in logs and magnet links.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for b in self.0 {
             write!(f, "{b:02x}")?;
@@ -26,106 +17,42 @@ impl fmt::Display for InfoHash {
     }
 }
 
-/// Smallest piece length clove accepts (16 KiB, the block size).
 pub const MIN_PIECE_LENGTH: u32 = 16 * 1024;
-/// Largest piece length clove accepts (128 MiB).
 pub const MAX_PIECE_LENGTH: u32 = 128 * 1024 * 1024;
 
-/// Most files a torrent may list.
-///
-/// The daemon opens every file of every hosted torrent at once, so a file is a
-/// descriptor for as long as the torrent is up, and the service units pin
-/// `RLIMIT_NOFILE` at 8192. A `.torrent` is a hostile surface (`SECURITY.md`),
-/// and one listing a few hundred thousand entries would take the SAM sockets
-/// down with it. A hundred thousand is more than any real torrent carries and
-/// still a number an operator can reason about against their limits.
 pub const MAX_FILES: usize = 100_000;
 
-/// Longest path component a torrent may name, in bytes — `NAME_MAX` on
-/// Linux and every filesystem clove is likely to meet. Refused here so the
-/// `ENAMETOOLONG` surfaces at the torrent rather than at the first block
-/// written, far from its cause.
 pub const MAX_COMPONENT_BYTES: usize = 255;
 
-/// Longest file path a torrent may name below the download root, in bytes
-/// with separators — `PATH_MAX`, less whatever the root itself takes, which
-/// is the operator's to keep short.
 pub const MAX_PATH_BYTES: usize = 4096;
 
-/// Most announce URLs a torrent keeps, counted across every tier.
-///
-/// Each kept URL is a naming lookup for the router and an announce per cycle
-/// for the announcer, one after another. A 2 MiB `.torrent` can carry some
-/// fifty thousand `.i2p` URLs, which is days per announce cycle and fifty
-/// thousand lookups — for a swarm reached through a handful of them at
-/// most. Sixteen covers every real announce-list; the rest are counted as
-/// skipped, the way a non-I2P URL is.
 pub const MAX_TRACKERS: usize = 16;
 
-/// Most pieces a torrent may have: as many as a `bitfield` message can carry.
-///
-/// The wire caps a message body at [`crate::wire::MAX_MESSAGE_LEN`], and a
-/// bitfield is one id byte followed by a bit per piece. A torrent with more
-/// pieces than that could be added but never exchange a bitfield with anyone,
-/// which is a torrent that silently never starts; refusing it here says why.
 pub const MAX_PIECES: u32 = (crate::wire::MAX_MESSAGE_LEN - 1) * 8;
 
-/// One file within a torrent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
-    /// Validated path components relative to the download root. For a
-    /// single-file torrent this is `[name]`; for multi-file torrents it is
-    /// `[name, subdir…, file]` — storage joins them under the data
-    /// directory either way.
     pub path: Vec<String>,
-    /// File size in bytes; zero-length files are legal.
     pub length: u64,
 }
 
-/// A validated .torrent.
 #[derive(Clone, Debug)]
 pub struct MetaInfo {
-    /// The torrent's identity on trackers and the wire.
     pub info_hash: InfoHash,
-    /// The `info.name` field: torrent display name and root path component.
     pub name: String,
-    /// Bytes per piece (except possibly the last).
     pub piece_length: u32,
-    /// SHA-1 expectation for every piece, in order.
-    ///
-    /// Shared, not owned: [`Storage`](crate::storage::Storage) wants the same
-    /// list, nothing mutates it after parsing, and 20 bytes per piece per copy
-    /// adds up across a catalogue of torrents.
     pub pieces: Arc<[[u8; 20]]>,
-    /// The torrent's files, in on-wire order.
     pub files: Vec<FileEntry>,
-    /// Sum of all file lengths.
     pub total_length: u64,
-    /// BEP 27 private flag (`info.private == 1`); common on I2P.
     pub private: bool,
-    /// Announce URL tiers (BEP 12) after the I2P-only filter, at most
-    /// [`MAX_TRACKERS`] URLs across them. May be empty: a torrent can still
-    /// be joined via PEX or magnet paths.
     pub trackers: Vec<Vec<String>>,
-    /// How many announce URLs were dropped — non-I2P ones, and I2P ones past
-    /// [`MAX_TRACKERS`]. The only trace they leave: callers may log "skipped
-    /// N trackers", nothing more.
     pub skipped_trackers: usize,
-    /// The raw bencoded `info` dictionary these fields came from — the exact
-    /// bytes the info-hash covers. Kept so we can serve BEP 9 metadata to
-    /// magnet peers and re-emit the torrent without re-encoding.
-    ///
-    /// Shared for the same reason as [`pieces`](MetaInfo::pieces), and the
-    /// larger of the two: this dictionary is mostly the piece hashes again.
     pub raw_info: Arc<[u8]>,
 }
 
-/// Why a .torrent was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Not valid bencode.
     Bencode(bencode::Error),
-    /// Structurally invalid; the message names the offending field.
     Invalid(&'static str),
 }
 
@@ -147,23 +74,6 @@ impl From<bencode::Error> for Error {
 }
 
 impl MetaInfo {
-    /// Turn per-file priorities into per-piece ones: each piece takes the
-    /// highest priority among the files it overlaps.
-    ///
-    /// Files do not respect piece boundaries, so a piece can hold the tail of
-    /// one file and the head of the next. Taking the maximum is what makes
-    /// skipping safe: a piece shared between a skipped file and a wanted one
-    /// stays wanted, because the wanted file cannot be completed without it.
-    /// The cost is that the skipped file receives those bytes anyway — its
-    /// first and last piece's worth — which is the same bargain every client
-    /// making this offer strikes, and the alternative is a file that can never
-    /// finish.
-    ///
-    /// `per_file` shorter than the file list leaves the remaining files at
-    /// normal priority; longer, and the extra entries are ignored. The daemon
-    /// validates the length before it ever gets here, so this is deliberately
-    /// total for the one caller that cannot: a resume file written by another
-    /// version, which must not be able to make a torrent unloadable.
     #[must_use]
     pub fn piece_priorities(&self, per_file: &[u8]) -> Vec<u8> {
         let piece_length = u64::from(self.piece_length);
@@ -179,8 +89,6 @@ impl MetaInfo {
             if priority == 0 || file.length == 0 {
                 continue;
             }
-            // The half-open byte range [start, offset) maps to pieces
-            // [start / plen, (offset - 1) / plen].
             let first = start / piece_length;
             let last = (offset - 1) / piece_length;
             for piece in first..=last {
@@ -196,23 +104,7 @@ impl MetaInfo {
         out
     }
 
-    /// Build a [`MetaInfo`] from a bare `info` dictionary — the bytes fetched
-    /// over BEP 9 for a magnet link, which have no surrounding torrent dict
-    /// or trackers.
-    ///
-    /// The info-hash is computed over `info_bytes` exactly (so it matches the
-    /// magnet's `btih`); the caller should compare it to the expected hash.
-    /// The result has no trackers (peers come from the magnet's `tr=` list,
-    /// PEX, or DHT later).
-    ///
-    /// # Errors
-    ///
-    /// The same structural errors as [`parse`](Self::parse); the bytes must
-    /// be a valid, self-consistent info dictionary.
     pub fn from_info_dict(info_bytes: &[u8]) -> Result<Self, Error> {
-        // Wrap as `d4:info<info_bytes>e` and reuse the validated path. The
-        // wrapper's raw `info` span is exactly `info_bytes`, so the info-hash
-        // is unchanged.
         let mut torrent = Vec::with_capacity(info_bytes.len() + 8);
         torrent.extend_from_slice(b"d4:info");
         torrent.extend_from_slice(info_bytes);
@@ -220,19 +112,7 @@ impl MetaInfo {
         Self::parse(&torrent)
     }
 
-    /// Parse and validate a .torrent file.
-    ///
-    /// # Errors
-    ///
-    /// Malformed bencode, or any structural violation: missing/mistyped
-    /// fields, piece length out of `MIN_PIECE_LENGTH..=MAX_PIECE_LENGTH`,
-    /// piece count disagreeing with the total length, or unsafe path
-    /// components.
     pub fn parse(input: &[u8]) -> Result<Self, Error> {
-        // One pass for both the tree and the span of the `info` entry. This
-        // used to decode twice — once for the tree and once to find the
-        // bytes — with the first tree alive throughout, which doubled the
-        // transient cost of the largest input a peer can hand us.
         let (root, info_range) = bencode::decode_with_entry(input, b"info")?;
         let info = root
             .get(b"info")
@@ -241,8 +121,6 @@ impl MetaInfo {
             return Err(Error::Invalid("info is not a dictionary"));
         }
 
-        // Hash the exact bytes: re-encoding non-canonical input would
-        // change the identity i2psnark peers agreed on.
         let info_range = info_range.ok_or(Error::Invalid("missing info dictionary"))?;
         let raw_info: Arc<[u8]> = Arc::from(&input[info_range]);
         let info_hash = InfoHash(Sha1::digest(&raw_info).into());
@@ -280,10 +158,6 @@ impl MetaInfo {
 
         let (files, total_length) = parse_files(info, name)?;
         let expected_pieces = total_length.div_ceil(u64::from(piece_length));
-        // Checked on the count the lengths imply, before it is compared with
-        // the hash list: the message is then about the cap rather than about
-        // a disagreement, and the check costs nothing however long the hash
-        // list is.
         if expected_pieces > u64::from(MAX_PIECES) {
             return Err(Error::Invalid(
                 "more pieces than a bitfield message can carry",
@@ -311,52 +185,14 @@ impl MetaInfo {
     }
 }
 
-/// An announce URL that has been parsed and accepted: `http://` to a host
-/// ending in `.i2p`, with everything a request needs already separated out.
-///
-/// One parse for both questions clove asks of a tracker URL — "is this ours to
-/// talk to" and "what request does it mean" — because two parsers that
-/// disagree let a URL through the filter that the builder then reads
-/// differently. They did: the filter cut the authority at `/`, `?` or `#`
-/// while the builder cut only at `/`, so `http://tracker.i2p?x=1` was accepted
-/// as a tracker and then dialed as a *host* named `tracker.i2p?x=1`, and a
-/// port survived the filter only to be handed to naming lookup as part of the
-/// hostname. Neither could work, and both failed far from the URL that caused
-/// them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackerUrl {
-    /// The host alone, lowercased — what SAM naming resolves. Never carries a
-    /// port: the router has no use for one, and I2P destinations do not have
-    /// them.
     pub host: String,
-    /// The authority as written, host plus any port, for the `Host` header.
     pub authority: String,
-    /// Path and query, always beginning with `/`.
     pub path_and_query: String,
 }
 
 impl TrackerUrl {
-    /// Parse an announce URL, or `None` if clove has no business dialing it.
-    ///
-    /// Accepts `http://` only. `https://` is refused deliberately: clove speaks
-    /// plain HTTP over an I2P stream (the tunnel is the encryption) and has no
-    /// TLS stack to speak anything else with, so a URL kept here that the
-    /// announcer could never dial would fail forever with nothing to show the
-    /// operator.
-    ///
-    /// Also refused, and each for a reason a `.torrent` from a stranger makes
-    /// concrete:
-    ///
-    /// - **Control characters and whitespace anywhere.** The path lands in a
-    ///   request line verbatim, so a `\r\n` in it appends headers of the
-    ///   sender's choosing to an announce we sign our name to — and the same
-    ///   URL is written to a log, where a newline forges a line.
-    /// - **Userinfo** (`user@host`): no business in an announce URL, and it
-    ///   hides the real host behind something that reads like one.
-    /// - **Fragments**: never sent to a server, so keeping one means the URL we
-    ///   dial is not the URL we were given.
-    /// - **Malformed percent escapes**, an empty host label, and a port that is
-    ///   not a number in range.
     #[must_use]
     pub fn parse(url: &str) -> Option<TrackerUrl> {
         let rest = url.strip_prefix("http://")?;
@@ -369,9 +205,6 @@ impl TrackerUrl {
         let (authority, path_and_query) = match rest.find('/') {
             Some(i) => (&rest[..i], rest[i..].to_owned()),
             None => match rest.find('?') {
-                // A query with no path: the target is `/?…`, not a host called
-                // `tracker.i2p?x=1`. This is the split the two old parsers
-                // disagreed about.
                 Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
                 None => (rest, "/".to_owned()),
             },
@@ -383,8 +216,6 @@ impl TrackerUrl {
             return None;
         }
 
-        // Split a trailing `:port`. Anything else after a colon is not an
-        // authority we understand, rather than a host to try anyway.
         let host = match authority.rsplit_once(':') {
             Some((host, port)) => {
                 if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
@@ -395,10 +226,6 @@ impl TrackerUrl {
             }
             None => authority,
         };
-        // By label rather than by suffix: `.i2p` has to be the last *label*,
-        // every label has to be non-empty, and there has to be one in front of
-        // it — so `i2p`, `.i2p` and `a..i2p` are all refused, and a host that
-        // merely ends in those characters is not mistaken for one.
         let host = host.to_ascii_lowercase();
         let mut labels = host.rsplit('.');
         if labels.next() != Some("i2p") {
@@ -418,7 +245,6 @@ impl TrackerUrl {
     }
 }
 
-/// Whether every `%` in `s` begins a complete two-hex-digit escape.
 fn valid_percent_escapes(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -438,13 +264,6 @@ fn valid_percent_escapes(s: &str) -> bool {
     true
 }
 
-/// True when `url` announces to an I2P destination: `http://` with a host
-/// ending in `.i2p` (which covers `.b32.i2p`). Anything else — IPs, clearnet
-/// hosts, other schemes — is not ours to talk to.
-///
-/// Exactly [`TrackerUrl::parse`] succeeding, which is what keeps this and
-/// [`crate::tracker::build_announce`] in the agreement they claim: a tracker we
-/// cannot talk to is dropped at parse time and counted, like any other.
 #[must_use]
 pub fn is_i2p_tracker(url: &str) -> bool {
     TrackerUrl::parse(url).is_some()
@@ -500,7 +319,6 @@ fn parse_files(info: &Value, name: &str) -> Result<(Vec<FileEntry>, u64), Error>
                     check_component(part)?;
                     path.push(part.to_owned());
                 }
-                // Each component fits a name; the whole has to fit a path.
                 let bytes: usize = path.iter().map(|part| part.len() + 1).sum();
                 if bytes > MAX_PATH_BYTES {
                     return Err(Error::Invalid("file path longer than a path can be"));
@@ -524,8 +342,6 @@ fn parse_trackers(root: &Value) -> Result<(Vec<Vec<String>>, usize), Error> {
     let mut skipped = 0usize;
     let mut kept_total = 0usize;
     if let Some(list) = root.get(b"announce-list") {
-        // BEP 12: list of tiers, each a list of URLs. Takes precedence
-        // over the flat announce key.
         let list = list
             .as_list()
             .ok_or(Error::Invalid("announce-list is not a list"))?;
@@ -566,26 +382,6 @@ fn as_size(v: &Value) -> Option<u64> {
     v.as_int().and_then(|n| u64::try_from(n).ok())
 }
 
-/// Reject a file list whose paths collide on disk.
-///
-/// Two entries with the same path alias the same file at different offsets in
-/// the torrent's byte space: their writes overwrite each other, the pieces over
-/// them can never verify, and the download retries forever against every peer
-/// it meets. A path that is a strict prefix of another is the same problem in
-/// the other direction — one entry wants a file where another wants a
-/// directory — and fails at file-creation time instead.
-///
-/// Sorting makes this a scan of neighbours: if one path is a prefix of another,
-/// everything sorting between them shares that prefix too, so a collision
-/// always shows up in an adjacent pair.
-///
-/// Compared case-folded, because the filesystem may: `A.txt` and `a.txt` are
-/// one file on a case-insensitive volume, which is the aliasing this exists
-/// to refuse, and a torrent that only works on a case-sensitive disk is not
-/// worth accepting on one. Unicode normalisation (NFC against NFD) is the
-/// same problem again on some filesystems and is *not* folded here — clove
-/// carries no normalisation tables, and a lower-casing is what `str` can do
-/// without one.
 fn check_distinct_paths(entries: &[FileEntry]) -> Result<(), Error> {
     let mut paths: Vec<Vec<String>> = entries
         .iter()
@@ -605,8 +401,6 @@ fn check_distinct_paths(entries: &[FileEntry]) -> Result<(), Error> {
     Ok(())
 }
 
-/// A path component usable under the data directory: nonempty, no
-/// separators, not `.`/`..`, no NUL, and no longer than a filename can be.
 fn check_component(s: &str) -> Result<(), Error> {
     let bad = s.is_empty()
         || s == "."
@@ -644,7 +438,6 @@ mod tests {
         Value::Dict(map)
     }
 
-    /// A minimal valid single-file torrent: 5 bytes, one piece.
     fn single_file(extra_root: Vec<(&str, Value)>) -> Vec<u8> {
         let info = dict(vec![
             ("name", bval("hello.txt")),
@@ -685,16 +478,10 @@ mod tests {
 
     #[test]
     fn info_hash_covers_raw_bytes() {
-        // Same info dict, different outer keys: identical hash.
         let a = MetaInfo::parse(&single_file(vec![])).unwrap();
         let b = MetaInfo::parse(&single_file(vec![("comment", bval("x"))])).unwrap();
         assert_eq!(a.info_hash, b.info_hash);
 
-        // The hash is SHA-1 over the exact `info` bytes as they sit in the
-        // input, which for a non-canonical torrent — unsorted keys, `info`
-        // ahead of `announce`, an unsorted key order inside `info` too — are
-        // not the bytes a re-encode would produce. Written by hand so that
-        // the encoder cannot have canonicalised them first.
         let raw_info = b"d6:pieces20:\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\
                          \x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\
                          12:piece lengthi16384e4:name9:hello.txt6:lengthi5ee";
@@ -746,8 +533,6 @@ mod tests {
         assert!(is_i2p_tracker("http://opentracker.dg2.i2p:80/announce"));
         assert!(is_i2p_tracker("http://TRACKER.EXAMPLE.I2P/announce"));
 
-        // https is not ours to speak: no TLS stack, and the announcer would
-        // reject the URL later anyway. Dropped at parse time instead.
         assert!(!is_i2p_tracker("https://tracker.example.i2p/announce"));
         assert!(!is_i2p_tracker("http://tracker.example.org/announce"));
         assert!(!is_i2p_tracker("udp://tracker.example.i2p/announce"));
@@ -775,8 +560,6 @@ mod tests {
         assert_eq!(t.skipped_trackers, 2);
     }
 
-    /// Every kept URL is a naming lookup and an announce per cycle; a
-    /// torrent does not get to make that fifty thousand of each.
     #[test]
     fn caps_kept_trackers_across_tiers() {
         let tier = |from: usize, n: usize| {
@@ -791,16 +574,12 @@ mod tests {
         let t = MetaInfo::parse(&input).unwrap();
         let kept: usize = t.trackers.iter().map(Vec::len).sum();
         assert_eq!(kept, MAX_TRACKERS);
-        // The first tier whole, the second cut, the third gone: the cap
-        // counts across tiers, not per tier.
         assert_eq!(t.trackers.len(), 2);
         assert_eq!(t.trackers[0].len(), 10);
         assert_eq!(t.trackers[1].len(), MAX_TRACKERS - 10);
         assert_eq!(t.trackers[1][0], "http://t10.i2p/announce");
         assert_eq!(t.skipped_trackers, 30 - MAX_TRACKERS);
 
-        // Exactly the cap is kept whole, and a clearnet URL does not use up
-        // a slot — it was never a candidate.
         let mut at_cap = vec![tier(0, MAX_TRACKERS)];
         at_cap.push(Value::List(vec![bval("http://tracker.example.org/a")]));
         let input = single_file(vec![("announce-list", Value::List(at_cap))]);
@@ -841,8 +620,6 @@ mod tests {
             )]))
         };
 
-        // Two entries naming one file: their writes would alias, and the
-        // pieces over them could never verify.
         let dup = torrent(vec![
             file(piece_len - 10, vec!["same.bin"]),
             file(10, vec!["same.bin"]),
@@ -852,7 +629,6 @@ mod tests {
             "duplicate file paths were accepted"
         );
 
-        // A file where another entry wants a directory.
         let shadow = torrent(vec![
             file(piece_len - 10, vec!["a"]),
             file(10, vec!["a", "b"]),
@@ -861,7 +637,6 @@ mod tests {
             matches!(MetaInfo::parse(&shadow), Err(Error::Invalid(_))),
             "a file path shadowing a directory was accepted"
         );
-        // Order must not matter.
         let shadow_rev = torrent(vec![
             file(10, vec!["a", "b"]),
             file(piece_len - 10, vec!["a"]),
@@ -871,8 +646,6 @@ mod tests {
             Err(Error::Invalid(_))
         ));
 
-        // Names that merely share a prefix are fine, and so are same-named
-        // files in different directories.
         let ok = torrent(vec![
             file(piece_len - 30, vec!["a"]),
             file(10, vec!["ab"]),
@@ -882,9 +655,6 @@ mod tests {
         MetaInfo::parse(&ok).expect("distinct paths that share prefixes are legal");
     }
 
-    /// The bytes of a multi-file torrent with `count` one-byte files, written
-    /// directly rather than through the encoder: a hundred thousand `Value`s
-    /// is a slow way to spell a test input.
     fn many_files(count: usize) -> Vec<u8> {
         let total = u64::try_from(count).unwrap();
         let pieces = total.div_ceil(u64::from(MIN_PIECE_LENGTH));
@@ -904,22 +674,16 @@ mod tests {
         out
     }
 
-    /// Every file is an open descriptor for as long as the torrent is hosted,
-    /// so the count is bounded here rather than discovered at `EMFILE`.
     #[test]
     fn caps_the_number_of_files() {
         assert_eq!(
             MetaInfo::parse(&many_files(MAX_FILES + 1)).err(),
             Some(Error::Invalid("too many files"))
         );
-        // The cap itself is a torrent, not a refusal.
         let at_cap = MetaInfo::parse(&many_files(MAX_FILES)).expect("a torrent at the file cap");
         assert_eq!(at_cap.files.len(), MAX_FILES);
     }
 
-    /// More pieces than a `bitfield` message can carry is a torrent that could
-    /// never exchange one, and is refused on the count the lengths imply —
-    /// before the hash list is consulted, so the reason given is the cap.
     #[test]
     fn caps_the_number_of_pieces_at_what_a_bitfield_can_carry() {
         let piece_len = i64::from(MIN_PIECE_LENGTH);
@@ -929,8 +693,6 @@ mod tests {
                 dict(vec![
                     ("name", bval("huge.bin")),
                     ("piece length", Value::Int(piece_len)),
-                    // A short hash list on purpose: the cap has to fire on
-                    // the arithmetic, not after a 160 MiB string is checked.
                     ("pieces", Value::Bytes(vec![0u8; 20])),
                     ("length", Value::Int(i64::from(pieces) * piece_len)),
                 ]),
@@ -942,17 +704,13 @@ mod tests {
                 "more pieces than a bitfield message can carry"
             ))
         );
-        // At the cap the count is legal and the complaint is the ordinary one.
         assert_eq!(
             MetaInfo::parse(&torrent(MAX_PIECES)).err(),
             Some(Error::Invalid("piece count disagrees with total length"))
         );
-        // The cap is what the wire can carry: an id byte and a bit per piece.
         assert_eq!(1 + MAX_PIECES.div_ceil(8), crate::wire::MAX_MESSAGE_LEN);
     }
 
-    /// `A.txt` and `a.txt` are one file on a case-insensitive volume, which
-    /// is exactly the aliasing the distinct-path check exists to refuse.
     #[test]
     fn rejects_paths_that_collide_up_to_case() {
         let piece_len = i64::from(MIN_PIECE_LENGTH);
@@ -980,7 +738,6 @@ mod tests {
             (vec!["A.txt"], vec!["a.txt"]),
             (vec!["Dir", "x"], vec!["dir", "x"]),
             (vec!["Ärger.txt"], vec!["ärger.txt"]),
-            // A file where another entry wants a directory, up to case.
             (vec!["A"], vec!["a", "b"]),
         ] {
             let input = torrent(vec![file(piece_len - 10, a.clone()), file(10, b.clone())]);
@@ -989,14 +746,10 @@ mod tests {
                 "{a:?} and {b:?} were both accepted"
             );
         }
-        // Different names that merely share letters are still distinct.
         let ok = torrent(vec![file(piece_len - 10, vec!["ab"]), file(10, vec!["ba"])]);
         MetaInfo::parse(&ok).expect("distinct names");
     }
 
-    /// A component longer than a filename, or a path longer than a path,
-    /// is refused at the torrent rather than as ENAMETOOLONG at the first
-    /// block written.
     #[test]
     fn rejects_over_long_components_and_paths() {
         let piece_len = i64::from(MIN_PIECE_LENGTH);
@@ -1029,7 +782,6 @@ mod tests {
                 "path component longer than a filename can be"
             ))
         );
-        // The name is a component too.
         assert_eq!(
             MetaInfo::parse(&torrent(&long, vec![file(vec!["a".into()])])).err(),
             Some(Error::Invalid(
@@ -1038,13 +790,10 @@ mod tests {
         );
         MetaInfo::parse(&torrent("album", vec![file(vec![fits.clone()])]))
             .expect("a component at the limit");
-        // Bytes, not characters: a multibyte name is measured as the
-        // filesystem measures it.
         let wide = "é".repeat(MAX_COMPONENT_BYTES / 2 + 1);
         assert!(wide.len() > MAX_COMPONENT_BYTES);
         assert!(MetaInfo::parse(&torrent("album", vec![file(vec![wide])])).is_err());
 
-        // Every component fits, the path does not.
         let deep: Vec<String> = (0..=MAX_PATH_BYTES / MAX_COMPONENT_BYTES)
             .map(|_| fits.clone())
             .collect();
@@ -1056,11 +805,8 @@ mod tests {
 
     #[test]
     fn rejects_structural_garbage() {
-        // Each case mutates the minimal torrent in one hostile way.
         let cases: Vec<Value> = vec![
-            // missing info
             dict(vec![("announce", bval("http://t.i2p/a"))]),
-            // piece length too small
             dict(vec![(
                 "info",
                 dict(vec![
@@ -1070,7 +816,6 @@ mod tests {
                     ("length", Value::Int(5)),
                 ]),
             )]),
-            // pieces not a multiple of 20
             dict(vec![(
                 "info",
                 dict(vec![
@@ -1080,7 +825,6 @@ mod tests {
                     ("length", Value::Int(5)),
                 ]),
             )]),
-            // piece count disagrees with length
             dict(vec![(
                 "info",
                 dict(vec![
@@ -1090,7 +834,6 @@ mod tests {
                     ("length", Value::Int(5)),
                 ]),
             )]),
-            // path traversal
             dict(vec![(
                 "info",
                 dict(vec![
@@ -1106,7 +849,6 @@ mod tests {
                     ),
                 ]),
             )]),
-            // name with a separator
             dict(vec![(
                 "info",
                 dict(vec![
@@ -1116,7 +858,6 @@ mod tests {
                     ("length", Value::Int(5)),
                 ]),
             )]),
-            // negative length
             dict(vec![(
                 "info",
                 dict(vec![

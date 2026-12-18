@@ -1,5 +1,3 @@
-//! Fuzz both ends of the hand-rolled HTTP/1.1 code: tracker replies coming
-//! in over an I2P stream, and API requests arriving on the control socket.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;

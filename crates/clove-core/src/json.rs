@@ -1,41 +1,18 @@
-//! A minimal hand-rolled JSON encoder + parser (SCOPE §9: no serde).
-//!
-//! `cloved` *emits* JSON (API responses); `clove` *parses* it to render tables
-//! (`--json` passes the body through). Both directions are here, a few hundred
-//! lines with exact control over escaping and hostile-input limits — all the
-//! surface the local API and CLI require. The daemon still never parses JSON:
-//! commands reach it as HTTP method + path + typed bodies.
-//!
-//! [`Value::Object`] preserves insertion order, so field order in the output
-//! is whatever the caller wrote — stable across runs, diff-friendly, and
-//! predictable in tests. [`parse`] preserves the order it read, too.
-
 use std::fmt::{self, Write as _};
 
-/// A JSON value to encode.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
-    /// JSON `null`.
     Null,
-    /// A boolean.
     Bool(bool),
-    /// A signed integer.
     Int(i64),
-    /// An unsigned integer (torrent sizes, counts).
     UInt(u64),
-    /// A floating-point number. Non-finite values encode as `null` (JSON has
-    /// no `NaN`/`Infinity`).
     Float(f64),
-    /// A string. Escaped per RFC 8259 on encode.
     Str(String),
-    /// An array of values.
     Array(Vec<Value>),
-    /// An object; keys are emitted in insertion order.
     Object(Vec<(String, Value)>),
 }
 
 impl Value {
-    /// Encode to a JSON string.
     #[must_use]
     pub fn encode(&self) -> String {
         let mut out = String::new();
@@ -56,11 +33,6 @@ impl Value {
             }
             Value::Float(f) => {
                 if f.is_finite() {
-                    // A whole float would print as "1", which re-parses as an
-                    // integer; keep the fraction so encode/parse round-trips.
-                    // This holds at every magnitude: `{}` never uses exponent
-                    // notation for f64, so a large whole float prints as a
-                    // bare digit string that reads back as `Int`/`UInt` too.
                     if f.fract() == 0.0 {
                         let _ = write!(out, "{f:.1}");
                     } else {
@@ -97,7 +69,6 @@ impl Value {
     }
 }
 
-/// Convenience: build a string value from anything `Into<String>`.
 impl From<&str> for Value {
     fn from(s: &str) -> Self {
         Value::Str(s.to_owned())
@@ -111,8 +82,6 @@ impl From<String> for Value {
 }
 
 impl Value {
-    /// This object's value for `key`, if this is an [`Object`](Value::Object)
-    /// that has it.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
@@ -121,7 +90,6 @@ impl Value {
         }
     }
 
-    /// The string, if this is a [`Str`](Value::Str).
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -130,9 +98,6 @@ impl Value {
         }
     }
 
-    /// The boolean, if this is a [`Bool`](Value::Bool). Strict: `1` and
-    /// `"true"` are not booleans, and a reader that accepts them hides the
-    /// encoder bug that produced them.
     #[must_use]
     pub fn as_bool(&self) -> Option<bool> {
         match self {
@@ -141,7 +106,6 @@ impl Value {
         }
     }
 
-    /// The elements, if this is an [`Array`](Value::Array).
     #[must_use]
     pub fn as_array(&self) -> Option<&[Value]> {
         match self {
@@ -150,10 +114,6 @@ impl Value {
         }
     }
 
-    /// This value as `u64` if it is a non-negative integer. Numeric fields
-    /// should be read through this or [`as_f64`](Value::as_f64) rather than
-    /// matched on a specific variant: which one a number arrives as depends on
-    /// how it was written, and JSON itself draws no such distinction.
     #[must_use]
     pub fn as_u64(&self) -> Option<u64> {
         match self {
@@ -163,8 +123,6 @@ impl Value {
         }
     }
 
-    /// This value as `f64` if it is any number (for display; large integers
-    /// may lose precision).
     #[must_use]
     #[allow(
         clippy::cast_precision_loss,
@@ -179,8 +137,6 @@ impl Value {
         }
     }
 
-    /// A compact one-line human rendering for table cells: a string bare
-    /// (unquoted), `null` as `-`, and anything else as its JSON.
     #[must_use]
     pub fn to_line(&self) -> String {
         match self {
@@ -191,16 +147,11 @@ impl Value {
     }
 }
 
-/// Deepest nesting [`parse`] accepts, so a hostile `[[[[…` cannot exhaust the
-/// stack.
 const MAX_DEPTH: usize = 128;
 
-/// Why parsing failed: a byte offset and a fixed reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
-    /// Byte offset into the input where the problem was found.
     pub at: usize,
-    /// What went wrong.
     pub what: &'static str,
 }
 
@@ -212,14 +163,6 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Parse one JSON value from `input`, rejecting trailing data.
-///
-/// # Errors
-///
-/// A [`ParseError`] with a byte offset on malformed input: bad tokens,
-/// unterminated or badly escaped strings, numbers that do not parse, nesting
-/// past the nesting limit (`MAX_DEPTH`, 128), or trailing bytes after the
-/// value.
 pub fn parse(input: &str) -> Result<Value, ParseError> {
     let mut parser = Parser {
         bytes: input.as_bytes(),
@@ -280,7 +223,7 @@ impl Parser<'_> {
 
     fn object(&mut self) -> Result<Value, ParseError> {
         self.enter()?;
-        self.pos += 1; // consume '{'
+        self.pos += 1;
         let mut fields = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -318,7 +261,7 @@ impl Parser<'_> {
 
     fn array(&mut self) -> Result<Value, ParseError> {
         self.enter()?;
-        self.pos += 1; // consume '['
+        self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -352,11 +295,9 @@ impl Parser<'_> {
     }
 
     fn string(&mut self) -> Result<String, ParseError> {
-        self.pos += 1; // consume opening quote
+        self.pos += 1;
         let mut out = String::new();
         loop {
-            // Copy a run of ordinary bytes. The run breaks only at '"', '\\',
-            // or a control byte — all ASCII — so the slice is whole UTF-8.
             let start = self.pos;
             while let Some(c) = self.peek() {
                 if c == b'"' || c == b'\\' || c < 0x20 {
@@ -403,10 +344,9 @@ impl Parser<'_> {
     }
 
     fn unicode_escape(&mut self, out: &mut String) -> Result<(), ParseError> {
-        self.pos += 1; // consume 'u'
+        self.pos += 1;
         let hi = self.hex4()?;
         let code = if (0xD800..=0xDBFF).contains(&hi) {
-            // High surrogate: must be followed by \uXXXX low surrogate.
             if self.peek() != Some(b'\\') {
                 return Err(self.err("lone high surrogate"));
             }
@@ -485,34 +425,16 @@ impl Parser<'_> {
                 return Ok(Value::UInt(n));
             }
         }
-        // Either a genuine float, or an integer literal too wide for u64.
         let value = text
             .parse::<f64>()
             .map_err(|_| self.err("invalid number"))?;
         if !value.is_finite() {
-            // A literal whose magnitude overflows f64 parses to infinity,
-            // which JSON has no text for: the encoder can only write it back
-            // as `null`. Refuse it here rather than hand the caller a value
-            // that changes meaning the moment it is re-serialised.
             return Err(self.err("number out of range"));
         }
         Ok(Value::Float(value))
     }
 }
 
-/// Write a JSON string literal, escaping per RFC 8259: `"` and `\` are
-/// backslash-escaped, the shortcuts `\b \t \n \f \r` are used where they
-/// apply, and any other control character below `0x20` becomes `\u00XX`.
-/// Non-ASCII UTF-8 passes through unescaped (valid JSON).
-///
-/// Also escaped, though RFC 8259 does not require it: `DEL`, the C1 controls
-/// (`U+0080`–`U+009F`), and the line and paragraph separators. `clove --json`
-/// prints the body verbatim, and `U+009B` is a one-byte CSI that xterm-family
-/// terminals honour in UTF-8 mode — so a raw C1 in the output is a terminal
-/// escape a torrent chose, the same as a raw `ESC` would be. The separators
-/// are the two characters JSON allows that a JavaScript string literal does
-/// not, and consumers that eval instead of parse still exist. All four
-/// spellings are still valid JSON and read back as the same characters.
 fn write_string(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
@@ -551,13 +473,9 @@ mod tests {
 
     #[test]
     fn whole_floats_keep_their_fraction() {
-        // Otherwise `1` comes back as Int and the round trip is lossy.
         assert_eq!(Value::Float(1.0).encode(), "1.0");
         assert_eq!(Value::Float(-15e9).encode(), "-15000000000.0");
         assert_eq!(parse("1.0").unwrap(), Value::Float(1.0));
-        // Regression, found by the `json` fuzz target: the fraction used to be
-        // kept only below 1e15, so a large whole float encoded as a bare digit
-        // string and read back as `Int(9111111111111111000)`.
         let big = parse("911111111111111111e1").unwrap();
         assert_eq!(big, Value::Float(9.111_111_111_111_111e18));
         assert_eq!(parse(&big.encode()).unwrap(), big);
@@ -573,14 +491,9 @@ mod tests {
 
     #[test]
     fn numbers_beyond_f64_are_refused() {
-        // `1e400` parses to infinity, which the encoder can only write back as
-        // `null`: a value that changes meaning on re-serialisation is an error
-        // here, not something to hand the caller.
         assert!(parse("1e400").is_err());
         assert!(parse("-1e400").is_err());
-        // The same literal without an exponent: too wide for u64 and for f64.
         assert!(parse(&format!("1{}", "0".repeat(400))).is_err());
-        // What still fits is a float, and survives the round trip.
         assert_eq!(parse("1e308").unwrap(), Value::Float(1e308));
         let wide = parse("123456789012345678901234567890").unwrap();
         assert_eq!(parse(&wide.encode()).unwrap(), wide);
@@ -599,14 +512,9 @@ mod tests {
             Value::from("a\"b\\c\n\t\u{01}").encode(),
             "\"a\\\"b\\\\c\\n\\t\\u0001\""
         );
-        // Non-ASCII passes through as UTF-8.
         assert_eq!(Value::from("café").encode(), "\"café\"");
     }
 
-    /// `clove --json` prints the body as it came, and a terminal reading it
-    /// acts on a C1 control exactly as it would on `ESC`: `U+009B` alone is a
-    /// CSI. They leave the encoder as escapes, never as raw bytes — and read
-    /// back as themselves.
     #[test]
     fn c1_controls_and_separators_are_escaped_and_round_trip() {
         let name = "evil\u{9b}2J\u{7f}\u{80}\u{9f}\u{2028}\u{2029}end";
@@ -624,7 +532,6 @@ mod tests {
             "\"evil\\u009b2J\\u007f\\u0080\\u009f\\u2028\\u2029end\""
         );
         assert_eq!(parse(&encoded).unwrap(), Value::from(name));
-        // The character just past the C1 block is ordinary text.
         assert_eq!(Value::from("\u{a0}").encode(), "\"\u{a0}\"");
     }
 
@@ -638,7 +545,6 @@ mod tests {
                 Value::Array(vec![Value::UInt(1), Value::UInt(2)]),
             ),
         ]);
-        // Field order follows insertion, not sorting.
         assert_eq!(v.encode(), r#"{"name":"demo","done":false,"peers":[1,2]}"#);
     }
 
@@ -653,7 +559,6 @@ mod tests {
         assert_eq!(parse("null").unwrap(), Value::Null);
         assert_eq!(parse(" true ").unwrap(), Value::Bool(true));
         assert_eq!(parse("-42").unwrap(), Value::Int(-42));
-        // Positive value beyond i64 becomes UInt.
         assert_eq!(
             parse("18446744073709551615").unwrap(),
             Value::UInt(u64::MAX)
@@ -669,8 +574,6 @@ mod tests {
             ("done".to_owned(), Value::Bool(false)),
             (
                 "peers".to_owned(),
-                // Small positive ints parse back as Int (JSON has no unsigned
-                // distinction), so use Int here for an exact round-trip.
                 Value::Array(vec![Value::Int(1), Value::Null]),
             ),
         ]);
@@ -682,7 +585,6 @@ mod tests {
     fn decodes_string_escapes_and_surrogates() {
         assert_eq!(parse(r#""a\nb\t\"c""#).unwrap(), Value::from("a\nb\t\"c"));
         assert_eq!(parse(r#""A""#).unwrap(), Value::from("A"));
-        // Surrogate pair for U+1F600.
         assert_eq!(parse(r#""😀""#).unwrap(), Value::from("😀"));
     }
 
@@ -708,12 +610,11 @@ mod tests {
             "\"\\x\"",
             "nul",
             "1 2",
-            "\"\\uD83D\"", // lone high surrogate
+            "\"\\uD83D\"",
             "-",
         ] {
             assert!(parse(bad).is_err(), "should reject {bad:?}");
         }
-        // Nesting past the depth cap is refused, not a stack overflow.
         let deep = "[".repeat(MAX_DEPTH + 5);
         assert!(parse(&deep).is_err());
     }

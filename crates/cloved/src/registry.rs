@@ -1,23 +1,3 @@
-//! The torrent registry: the daemon's engine host — hosted torrents, their
-//! on-disk state (`docs/STATE-FORMAT.md`), and, once a network backend is
-//! attached, a live [`Torrent`] + [`Swarm`] per unpaused entry.
-//!
-//! Generic over the dialer so the mock network proves the engine wiring in CI
-//! and the SAM backend slots into the same seam.
-//! Until [`attach_network`](Registry::attach_network) is called, entries are
-//! static state ("waiting for router"); afterwards each unpaused torrent gets
-//! storage, a live engine instance registered with the session's
-//! [`InboundDemux`], and a dial-only [`Swarm`] (inbound arrives via the
-//! demux).
-//!
-//! Layout under the data dir:
-//! - `state/<info-hash>.torrent` — the exact `.torrent` bytes.
-//! - `state/<info-hash>.resume`  — versioned bencode resume data.
-//! - `downloads/<name>/…`        — the torrent's files.
-//!
-//! State files are written atomically (temp + fsync + rename), so a crash mid
-//! -write never corrupts them — worst case is re-verification.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -39,35 +19,16 @@ use clove_core::swarm::{
     AnnounceTarget, Announcer, AnnouncerConfig, InboundDemux, Swarm, SwarmConfig,
 };
 use clove_core::torrent::{DEFAULT_MAINTENANCE_INTERVAL, Maintenance, Torrent};
-use i2pnet::naming::NamingCache;
-use i2pnet::{I2pDialer, I2pNamingLookup};
-// Only the test-support `add_peer` and the tests themselves name a peer
-// directly; the daemon learns peers from announces, PEX and inbound streams.
 #[cfg(test)]
 use i2pnet::DestHash;
+use i2pnet::naming::NamingCache;
+use i2pnet::{I2pDialer, I2pNamingLookup};
 
-/// The `clove.conf` tunables the registry acts on.
-///
-/// One struct rather than a growing argument list: the registry is where the
-/// operator's ceilings meet the engine, and every one of them arrives the same
-/// way. [`Default`] is the empty-config configuration — what a fresh install
-/// runs with, and what tests want.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
-    /// Lay files out at full length on creation rather than letting them go
-    /// sparse (`preallocate` in clove.conf(5)).
     pub(crate) preallocate: bool,
-    /// Ceiling on peer connections across every hosted torrent at once.
-    ///
-    /// The per-torrent ceiling is not here: it reaches the engine through
-    /// [`SwarmConfig::max_peers`] and the demux, which is where it was
-    /// already, and one value with two homes is how they drift apart.
     pub(crate) peer_limit: usize,
-    /// How many incomplete torrents may run at once.
-    /// How many complete torrents may seed at once.
-    /// Stop seeding at this ratio, in thousandths; `0` seeds without limit.
     pub(crate) seed_ratio_milli: u64,
-    /// Stop seeding after this long with no peer; `0` never stops.
     pub(crate) seed_idle_minutes: u64,
 }
 
@@ -76,8 +37,6 @@ impl Default for Limits {
         Limits {
             preallocate: false,
             peer_limit: config::DEFAULT_PEER_LIMIT,
-            // Seeding without limit: stopping is a deviation an operator opts
-            // into, not something a fresh install does behind their back.
             seed_ratio_milli: 0,
             seed_idle_minutes: 0,
         }
@@ -95,7 +54,6 @@ impl From<&config::Config> for Limits {
     }
 }
 
-/// The set of hosted torrents plus where their state lives.
 pub(crate) struct Registry<D: I2pDialer + I2pNamingLookup + Clone + Send + Sync + 'static>
 where
     D::Stream: 'static,
@@ -103,31 +61,18 @@ where
     state_dir: PathBuf,
     downloads_dir: PathBuf,
     limits: Limits,
-    /// The client-wide connection ceiling every hosted torrent draws on.
-    ///
-    /// Owned by the registry rather than by the attached network, because it
-    /// outlives any one session: a router restart tears every peer down and
-    /// returns their slots, and the ceiling itself is the operator's
-    /// configuration, not the session's.
     budget: Arc<PeerBudget>,
     torrents: BTreeMap<[u8; 20], Hosted>,
-    /// Magnet adds still fetching their metadata (BEP 9). Promoted into
-    /// `torrents` by [`complete_magnet`](Registry::complete_magnet).
     pending: BTreeMap<[u8; 20], PendingMagnet>,
     network: Option<Network<D>>,
 }
 
-/// A magnet awaiting metadata; its fetch loop runs on a daemon thread.
 struct PendingMagnet {
     magnet: Magnet,
-    /// Set once a fetch thread owns this entry, so it is spawned once.
     claimed: bool,
-    /// What the fetch loop has managed so far.
     progress: FetchProgress,
 }
 
-/// The visible half of a metadata fetch: how hard it has tried, and why the
-/// last attempt did not work.
 #[derive(Default)]
 struct FetchProgress {
     rounds: u32,
@@ -138,9 +83,7 @@ struct FetchProgress {
     last_error: Option<String>,
 }
 
-/// What a metadata-fetch round has to work with.
 pub(crate) struct FetchContext<D> {
-    /// The magnet's I2P tracker URLs.
     pub(crate) trackers: Vec<String>,
     pub(crate) dialer: D,
     pub(crate) naming: NamingCache<D>,
@@ -148,35 +91,21 @@ pub(crate) struct FetchContext<D> {
     pub(crate) dest_b64: String,
 }
 
-/// The attached network backend: everything needed to bring a torrent live.
 struct Network<D> {
     dialer: D,
     demux: Arc<InboundDemux>,
     peer_id: [u8; 20],
     swarm_config: SwarmConfig,
-    /// Our session's full base64 destination, for announce `ip=`.
     dest_b64: String,
-    /// Shared lookup cache (R6) in front of the session's resolver.
     naming: NamingCache<D>,
 }
 
 impl<D: I2pDialer> Network<D> {
-    /// Whether this network is still worth handing work to.
     fn usable(&self) -> bool {
         self.dialer.usable()
     }
 }
 
-/// A pass over everything a torrent has on disk, to be run *outside* the
-/// registry lock.
-///
-/// `verify_all` reads and SHA-1s every byte present, which for a large torrent
-/// is minutes of work. The registry lives behind one mutex that every API
-/// request takes, so hashing while holding it stops the whole daemon: status,
-/// list, pause, remove and the periodic resume writer all queue behind it. The
-/// lock therefore hands out this job, the hashing happens with nothing held, and
-/// a second short lock publishes the result
-/// ([`finish_scan`](Registry::finish_scan)).
 #[must_use = "a scan that is never run and published leaves its torrent marked \
               as verifying, and it will never start"]
 pub(crate) struct ScanJob {
@@ -187,70 +116,30 @@ pub(crate) struct ScanJob {
 }
 
 impl ScanJob {
-    /// The torrent this pass is for.
     pub(crate) fn info_hash(&self) -> &[u8; 20] {
         &self.info_hash
     }
 
-    /// Lay the files out if they are not there yet, then hash what is.
-    ///
-    /// Takes as long as it takes; the caller must not be holding the registry.
-    ///
-    /// # Errors
-    ///
-    /// Any filesystem error opening or reading the torrent's files.
     pub(crate) fn run(&self) -> io::Result<Bitfield> {
         let storage = Storage::create(&self.meta, &self.downloads_dir, self.preallocate)?;
         storage.verify_all()
     }
 }
 
-/// Whether a hosted torrent should be running, and if not, why not.
-///
-/// An enum rather than a `paused` boolean beside a reason, per `SCOPE.md` §9:
-/// a stopped torrent cannot exist without an answer to the question its
-/// operator will ask. The transitions are:
-///
-/// | From | To | On |
-/// |---|---|---|
-/// | `Running` | `Paused` | `clove pause`, the seed ratio, the seed idle limit |
-/// | `Paused` | `Running` | `clove resume` |
-///
-/// Only `Paused` is persisted (resume `paused`); `Running` is what everything
-/// else is.
-///
-/// Orthogonal to it is [`Hosted::scanning`]: a hash pass can be running over a
-/// paused torrent, which is exactly what `clove verify` does, so that stays a
-/// separate flag rather than a third variant here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wanted {
-    /// Should run, and does when the session is up.
     Running,
-    /// Stopped, and why. Survives restarts; nothing but the operator takes a
-    /// torrent out of this state, whichever reason put it there.
     Paused(Why),
 }
 
-/// Why a torrent is stopped.
-///
-/// Carried by [`Wanted::Paused`] rather than kept alongside it, so a stopped
-/// torrent cannot exist without an answer to the question its operator will
-/// ask. A torrent that stops for a reason nobody can read is a bug report
-/// about a torrent that "stopped working".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Why {
-    /// `clove pause`, or a torrent loaded from a resume file that predates
-    /// this distinction.
     Operator,
-    /// It reached its seed ratio (`seed_ratio`).
     SeedRatio,
-    /// It seeded with no peer for `seed_idle_minutes`.
     SeedIdle,
 }
 
 impl Why {
-    /// The wire/on-disk tag. Explicit rather than derived from the variant
-    /// order, because these numbers are in a file format.
     fn code(self) -> i64 {
         match self {
             Why::Operator => 0,
@@ -259,9 +148,6 @@ impl Why {
         }
     }
 
-    /// Read a tag back. An unknown code reads as [`Why::Operator`]: a paused
-    /// torrent is paused whatever the reason field says, and refusing to load
-    /// one over a label would be the wrong trade entirely.
     fn from_code(code: i64) -> Why {
         match code {
             1 => Why::SeedRatio,
@@ -270,7 +156,6 @@ impl Why {
         }
     }
 
-    /// What `clove show` says about it.
     fn describe(self) -> &'static str {
         match self {
             Why::Operator => "paused by the operator",
@@ -280,104 +165,43 @@ impl Why {
     }
 }
 
-/// One hosted torrent's in-memory summary.
 struct Hosted {
     meta: MetaInfo,
     have: Bitfield,
-    /// The subset of [`have`](Hosted::have) we have both hashed and made
-    /// durable — what a restart is allowed to believe without re-reading the
-    /// disk.
-    ///
-    /// Advanced only after a successful `sync_all`, so it lags `have` by at
-    /// most one persist tick while a torrent is running and catches up on a
-    /// clean stop. A crash therefore costs re-verifying that tick's worth,
-    /// which is the bargain `docs/STATE-FORMAT.md` describes and the reason
-    /// the two fields exist separately at all.
     verified: Bitfield,
     priorities: Vec<u8>,
     uploaded: u64,
     downloaded: u64,
-    /// Peers attached right now, and destinations we could dial. Snapshotted
-    /// by [`Registry::refresh`] alongside the byte counters, because a live
-    /// run's first question is never "how many bytes" but "is anybody there":
-    /// zero peers and zero bytes is a peer-acquisition problem, while eight
-    /// peers and zero bytes is a wire or choking problem, and the two look
-    /// identical without this number.
     peers: usize,
     known_peers: usize,
-    /// Of those, how many arrived over `i2p_pex`.
     pex_peers: u64,
-    /// Destinations this run has banned for serving bytes that failed
-    /// verification (`docs/PROTOCOL.i2p-bt` §4.8). Live-only, like `peers`.
     banned_peers: usize,
-    /// The first disk error the engine hit writing or verifying a block, if
-    /// any. A download with one of these is stalled on the operator, not on
-    /// the swarm, and `clove list` has to say so.
     storage_error: Option<String>,
-    /// Peers that reached us rather than being dialed — the live proof of the
-    /// inbound `STREAM FORWARD` path (`PROTOCOL.i2p-bt` §2.5).
     inbound_peers: u64,
-    /// Announces that worked, announces that did not, and the last reason —
-    /// the first question to ask of a torrent with no peers.
     announces_ok: u32,
     announces_failed: u32,
     last_announce_error: Option<String>,
-    /// Whether this torrent should be running, and if not, why not.
     wanted: Wanted,
-    /// Pick pieces in order rather than rarest-first (SCOPE §3).
     sequential: bool,
-    /// When this torrent was added (Unix seconds), which is the order the
-    /// listing is in. Persisted since resume v4; 0 for anything added before
-    /// that, which sorts it first.
     added: u64,
-    /// Up and down rates in bytes per second, smoothed over the refresh tick.
-    ///
-    /// The listing had lifetime totals and nothing else, so it could not
-    /// answer the first question anybody asks a torrent client — is anything
-    /// moving *now*. Computed here rather than differenced by each client, so
-    /// there is one implementation and `--json` consumers get it too.
     up_rate: f64,
     down_rate: f64,
-    /// The counters and the moment [`Registry::refresh`] last read them, which
-    /// is what the rates above are a difference of.
     rate_mark: Option<(Instant, u64, u64)>,
-    /// This torrent's own seed ratio in thousandths, or `0` to follow the
-    /// daemon's. Persisted (resume v5).
     seed_ratio_milli: u64,
-    /// Since when this torrent has been seeding with nobody attached, for the
-    /// idle limit. `None` while it has a peer, or is not seeding at all.
-    ///
-    /// In memory only: a restart starts the clock again, which is the
-    /// forgiving direction — it costs a torrent nothing but time.
     idle_since: Option<Instant>,
-    /// A hash of everything on disk is running for this torrent, outside the
-    /// registry lock. Nothing may start its engine or publish a have-set until
-    /// that finishes.
     scanning: bool,
     live: Option<Live>,
 }
 
-/// A torrent's running engine half.
 struct Live {
     torrent: Arc<Torrent>,
     swarm: Swarm,
     announcer: Option<Announcer>,
-    /// Keep-alives, idle-peer drops and choke rounds. Held rather than used:
-    /// dropping it with the rest of `Live` is what stops the tick on pause.
     _maintenance: Maintenance,
-    /// Lifetime (uploaded, downloaded) at engine start; the torrent's own
-    /// counters are per-run deltas on top of these.
     stats_base: (u64, u64),
 }
 
 impl Hosted {
-    /// Fold this refresh's byte counts into the smoothed rates.
-    ///
-    /// Uses the wall-clock gap since the last call rather than assuming the
-    /// refresh interval: refreshes also happen on demand — every `list` and
-    /// `show` triggers one — so the gap is whatever it is, and dividing by a
-    /// nominal tick would report a rate several times too high the moment
-    /// anybody polled.
     #[expect(
         clippy::cast_precision_loss,
         reason = "a byte delta over one refresh tick is nowhere near 2^53, and \
@@ -386,15 +210,10 @@ impl Hosted {
     fn update_rates(&mut self) {
         let now = Instant::now();
         let Some((then, up_then, down_then)) = self.rate_mark else {
-            // First reading: a baseline to measure the next one against, and
-            // no rate yet. Guessing one from lifetime totals would report a
-            // week's average as the current speed.
             self.rate_mark = Some((now, self.uploaded, self.downloaded));
             return;
         };
         let elapsed = now.duration_since(then).as_secs_f64();
-        // Two refreshes in the same instant divide by ~zero; keep the previous
-        // estimate rather than inventing an enormous one.
         if elapsed < 0.05 {
             return;
         }
@@ -409,17 +228,11 @@ impl Hosted {
         self.rate_mark = Some((now, self.uploaded, self.downloaded));
     }
 
-    /// The resume record to persist for this torrent's current state.
     fn resume(&self, info_hash: [u8; 20]) -> Resume {
         Resume {
             info_hash,
             num_pieces: self.have.len(),
             have: self.have.as_bytes().to_vec(),
-            // Not a copy of `have`. A piece enters `have` when its bytes pass
-            // SHA-1 in memory, which says nothing about whether the write
-            // reached the platter; `verified` is the weaker, truer claim that
-            // we fsynced the files and the piece was good as of then
-            // (`docs/STATE-FORMAT.md`).
             verified: self.verified.as_bytes().to_vec(),
             priorities: self.priorities.clone(),
             uploaded: self.uploaded,
@@ -436,32 +249,14 @@ impl Hosted {
     }
 }
 
-/// Milliseconds since the Unix epoch, or 0 if the clock is before it.
-///
-/// Only ever used for the listing's order, so a clock that cannot be read
-/// sensibly costs an ordering, not a start. Milliseconds because seconds are
-/// not enough to order a bulk add — see [`Resume::added`].
-///
-/// [`Resume::added`]: clove_core::resume::Resume::added
 fn now_unix_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// How much of the previous rate estimate survives each refresh.
-///
-/// An exponentially weighted mean rather than the raw per-tick difference:
-/// piece traffic is bursty enough that the instantaneous number jumps around
-/// too much to read, and a rate an operator cannot read is not a rate. Low
-/// enough to still respond within a few seconds of a torrent stalling.
 const RATE_SMOOTHING: f64 = 0.6;
 
-/// A smoothed rate as whole bytes per second, for the API.
-///
-/// Integer rather than float on the wire: a rate is a measurement with maybe
-/// two useful digits, and a JSON reader should not have to look at
-/// `1234.5678901` and wonder which of it means anything.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -469,8 +264,6 @@ const RATE_SMOOTHING: f64 = 0.6;
               the result is a displayed rate"
 )]
 fn rounded(rate: f64) -> u64 {
-    // A rate that reaches this is not a rate, and anything at all is a better
-    // answer than a wrapped one.
     const CLAMP: f64 = 1e18;
     if !rate.is_finite() || rate <= 0.0 {
         return 0;
@@ -478,14 +271,10 @@ fn rounded(rate: f64) -> u64 {
     rate.min(CLAMP) as u64
 }
 
-/// Why a torrent action (pause, verify, set priorities…) failed.
 #[derive(Debug)]
 pub(crate) enum ActionError {
-    /// No torrent with that info-hash (404).
     NotFound,
-    /// The request was malformed (400).
     BadInput(&'static str),
-    /// A filesystem error (500).
     Io(io::Error),
 }
 
@@ -499,39 +288,18 @@ impl fmt::Display for ActionError {
     }
 }
 
-/// What an operator asked for at add time.
-///
-/// Both settings are ones a torrent would otherwise need a second command to
-/// change, after it had already started doing the wrong thing — beginning a
-/// download you meant to queue for later, or picking pieces rarest-first when
-/// you added it to watch.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct AddOptions {
-    /// Add it stopped rather than letting it start.
     pub(crate) paused: bool,
-    /// Pick pieces in file order from the outset.
     pub(crate) sequential: bool,
 }
 
-/// Why adding a torrent failed (mapped to an HTTP status by the caller).
 #[derive(Debug)]
 pub(crate) enum AddError {
-    /// The `.torrent` did not parse (400).
     Parse(metainfo::Error),
-    /// The magnet URI did not parse (400).
     Magnet(magnet::Error),
-    /// A torrent with this info-hash is already hosted (409).
     Duplicate,
-    /// A different torrent with the same `name` is already hosted (409).
-    ///
-    /// Files live under `downloads/<name>/…`, and storage opens them with
-    /// `O_CREAT` but not `O_EXCL`, so two torrents sharing a name share
-    /// inodes: both engines write at their own offsets, both fail
-    /// verification for ever, and the first one's data is quietly destroyed.
-    /// `check_distinct_paths` refuses exactly this *within* a torrent; this is
-    /// the same rule between them. Carries the name, scrubbed for display.
     NameClash(String),
-    /// A filesystem error (500).
     Io(io::Error),
 }
 
@@ -551,19 +319,10 @@ impl fmt::Display for AddError {
     }
 }
 
-/// Why removing a torrent failed.
 #[derive(Debug)]
 pub(crate) enum RemoveError {
-    /// No torrent with that info-hash (404).
     NotFound,
-    /// A hash pass over its files is running, outside the lock (400).
-    ///
-    /// The scan job holds no lock and opens the files with `O_CREAT`, so a
-    /// removal that deleted them out from under it would watch them come
-    /// back — laid out empty, and `fallocate`d under `preallocate yes` — and
-    /// then find nothing to publish to. Waiting is the only safe order.
     Scanning,
-    /// A filesystem error (500).
     Io(io::Error),
 }
 
@@ -585,13 +344,6 @@ impl<D: I2pDialer + I2pNamingLookup + Clone + Send + Sync + 'static> Registry<D>
 where
     D::Stream: 'static,
 {
-    /// Open the registry under `data_dir`, creating the `state`/`downloads`
-    /// directories and loading any previously added torrents. No network is
-    /// attached yet; torrents sit in "waiting for router".
-    ///
-    /// # Errors
-    ///
-    /// The state or downloads directory cannot be created.
     pub(crate) fn open(data_dir: &Path, limits: Limits) -> io::Result<Registry<D>> {
         let state_dir = data_dir.join("state");
         let downloads_dir = data_dir.join("downloads");
@@ -610,8 +362,6 @@ where
         Ok(registry)
     }
 
-    /// Attach the network backend (the session's dialer and inbound demux)
-    /// and bring every unpaused torrent live.
     pub(crate) fn attach_network(
         &mut self,
         dialer: D,
@@ -632,35 +382,14 @@ where
         self.reconcile();
     }
 
-    /// Bring the set of running engines in line with what each torrent wants.
-    ///
-    /// The one place that decides what runs. Everything that could change the
-    /// answer — an add, a pause, a resume, a removal, a completion, a session
-    /// coming up — calls this rather than starting or stopping a torrent
-    /// itself, so the decision cannot be made in one path and forgotten in
-    /// another.
-    ///
-    /// **Stable by construction.** The decision is a function of the torrents'
-    /// own states, not of what happens to be running, so a pass that changes
-    /// nothing stops nothing: torrents already live stay live and keep their
-    /// peers. That matters because stopping and restarting a torrent costs its
-    /// whole peer set and a fresh announce.
-    ///
-    /// Every wanted torrent runs. What bounds the client is the peer budget,
-    /// not a count of torrents: `peer_limit` across all of them and
-    /// `torrent_peer_limit` within each (`clove.conf(5)`).
     pub(crate) fn reconcile(&mut self) {
         if self.network.is_none() {
-            // Nothing can run without a session; `waiting-for-router` is the
-            // honest state for all of them.
             return;
         }
 
         let mut start = Vec::new();
         let mut stop = Vec::new();
         for (info_hash, hosted) in &self.torrents {
-            // A paused torrent is the operator's decision and a scanning one
-            // has no publishable have-set yet.
             if matches!(hosted.wanted, Wanted::Paused(_)) || hosted.scanning {
                 stop.push(*info_hash);
             } else {
@@ -678,15 +407,6 @@ where
         }
     }
 
-    /// Stop any torrent that has met its seeding limits.
-    ///
-    /// Run from the periodic tick, before the rebalance, so a torrent that
-    /// stops here frees its slot in the same pass rather than a tick later.
-    ///
-    /// Only *seeding* torrents are candidates: a ratio is meaningless while a
-    /// torrent is still fetching, and stopping an incomplete download because
-    /// it had no peers for an hour would turn a quiet swarm into a torrent
-    /// that never finishes.
     fn enforce_seed_limits(&mut self) {
         let idle_limit = (self.seed_idle_minutes() > 0)
             .then(|| Duration::from_secs(self.seed_idle_minutes().saturating_mul(60)));
@@ -704,9 +424,6 @@ where
                 stop.push((*info_hash, Why::SeedRatio));
                 continue;
             }
-            // The idle clock runs only while seeding with nobody attached, and
-            // resets the moment a peer arrives — so "idle" means genuinely
-            // nobody wants this, not "quiet for a while".
             if hosted.peers > 0 {
                 hosted.idle_since = None;
                 continue;
@@ -736,20 +453,10 @@ where
         }
     }
 
-    /// The configured idle limit in minutes.
     fn seed_idle_minutes(&self) -> u64 {
         self.limits.seed_idle_minutes
     }
 
-    /// Set one torrent's seed ratio, in thousandths; `0` follows the daemon's.
-    ///
-    /// A torrent stopped *because* of its ratio is un-stopped by raising it —
-    /// otherwise the operator raises the limit, nothing happens, and the
-    /// reason is invisible.
-    ///
-    /// # Errors
-    ///
-    /// [`ActionError::NotFound`], or a filesystem error persisting it.
     pub(crate) fn set_seed_ratio(
         &mut self,
         info_hash: &[u8; 20],
@@ -775,9 +482,6 @@ where
             .map_err(ActionError::Io)
     }
 
-    /// Detach the network backend (session lost): every live torrent goes
-    /// offline with its progress snapshotted, and entries fall back to
-    /// "waiting-for-router" until a rebuilt session re-attaches.
     pub(crate) fn detach_network(&mut self) {
         let hashes: Vec<[u8; 20]> = self.torrents.keys().copied().collect();
         for info_hash in hashes {
@@ -787,10 +491,6 @@ where
         self.persist_progress();
     }
 
-    /// Bring a hosted, unpaused torrent live: open storage, build the engine
-    /// instance from the persisted have-set, register it with the demux, and
-    /// start its dial swarm. A no-op without a network, for a paused torrent,
-    /// or if already live.
     fn start_live(&mut self, info_hash: &[u8; 20]) -> io::Result<()> {
         let Some(network) = &self.network else {
             return Ok(());
@@ -798,9 +498,6 @@ where
         let Some(hosted) = self.torrents.get_mut(info_hash) else {
             return Ok(());
         };
-        // A scan in flight owns this torrent's have-set until it publishes.
-        // Starting the engine now would hand it an empty one and re-download
-        // data that is already on disk.
         if hosted.wanted != Wanted::Running || hosted.live.is_some() || hosted.scanning {
             return Ok(());
         }
@@ -817,9 +514,6 @@ where
             network.peer_id,
             Arc::clone(&self.budget),
         );
-        // Before anything is dialed, so the first pick already knows what the
-        // user asked for. Persisted priorities that never reached the engine
-        // were a `clove priority` that reported success and changed nothing.
         torrent.set_piece_priorities(&hosted.meta.piece_priorities(&hosted.priorities));
         network.demux.register(&torrent);
         let swarm = Swarm::dial_only(
@@ -827,8 +521,6 @@ where
             network.dialer.clone(),
             network.swarm_config,
         );
-        // Tracker announces are the swarm's peer feed; a trackerless torrent
-        // relies on operator peers and PEX.
         let urls: Vec<String> = hosted.meta.trackers.iter().flatten().cloned().collect();
         let announcer = if urls.is_empty() {
             None
@@ -857,10 +549,6 @@ where
         Ok(())
     }
 
-    /// Take a torrent offline: unregister from the demux, snapshot its
-    /// progress, and signal its swarm to stop (without blocking on in-flight
-    /// dials). Peers already attached drain on their own; full disconnect
-    /// arrives with the peer-timeout work.
     fn stop_live(&mut self, info_hash: &[u8; 20]) {
         let Some(hosted) = self.torrents.get_mut(info_hash) else {
             return;
@@ -871,9 +559,6 @@ where
         if let Some(network) = &self.network {
             network.demux.unregister(info_hash);
         }
-        // A clean stop is the one moment the two sets can legitimately meet:
-        // flush, then claim exactly what the flush covered. Without this every
-        // pause would leave up to a tick's worth to re-verify on resume.
         match live.torrent.sync_storage() {
             Ok(durable) => hosted.verified = durable,
             Err(e) => eprintln!("cloved: syncing {}: {e}", hex(info_hash)),
@@ -887,8 +572,6 @@ where
             announcer.request_stop();
         }
         live.torrent.disconnect_all();
-        // Graceful goodbye to the trackers, best-effort and detached — but
-        // only when there is a working session to send it over.
         if let Some(network) = &self.network
             && network.usable()
         {
@@ -911,7 +594,6 @@ where
         }
     }
 
-    /// Refresh each live torrent's progress and stats snapshot.
     fn refresh(&mut self) {
         for hosted in self.torrents.values_mut() {
             if let Some(live) = &hosted.live {
@@ -930,21 +612,8 @@ where
                 hosted.announces_failed = failed;
                 hosted.last_announce_error = why;
             } else {
-                // No engine means no peers. Leaving the last live values in
-                // place would show a paused torrent still holding eight peers.
-                //
-                // `pex_peers` is deliberately not cleared: it is a count of
-                // what happened, not a description of the present, and a live
-                // run that proved peer exchange works should not lose that
-                // evidence the moment the operator pauses the torrent. It
-                // resets on its own when a new engine starts, since the
-                // engine's own counter starts at zero.
                 hosted.peers = 0;
                 hosted.known_peers = 0;
-                // An offline torrent moves nothing. Leaving the last live
-                // figures in place would show a paused torrent still pulling
-                // 400 KiB/s, which is the same class of lie as the peer count
-                // above.
                 hosted.up_rate = 0.0;
                 hosted.down_rate = 0.0;
                 hosted.rate_mark = None;
@@ -953,25 +622,14 @@ where
         }
     }
 
-    /// Snapshot every live torrent's progress and persist its resume record.
-    /// Called periodically by the daemon and around lifecycle transitions.
     pub(crate) fn persist_progress(&mut self) {
         self.refresh();
-        // Seeding limits first, so a torrent that stops here frees its slot
-        // in the same pass rather than a tick later.
         self.enforce_seed_limits();
-        // A torrent stopped by its seed limits above has just changed what it
-        // wants. Nothing else notices a completion — it happens in the engine,
-        // not through an API call — so this is where that lands.
         self.reconcile();
         for (info_hash, hosted) in &mut self.torrents {
             let Some(live) = &hosted.live else {
                 continue;
             };
-            // Make the data durable before recording that it is. A failure is
-            // not fatal — the resume file is still written, just with the older
-            // verified set, so the next start re-checks what this tick could
-            // not promise for.
             match live.torrent.sync_storage() {
                 Ok(durable) => hosted.verified = durable,
                 Err(e) => eprintln!("cloved: syncing {}: {e}", hex(info_hash)),
@@ -984,16 +642,6 @@ where
         }
     }
 
-    /// Hand a live torrent a peer to dial.
-    ///
-    /// Test support: the engine tests need a peer from somewhere, and on the
-    /// mock network there is no tracker to get one from. The daemon has no
-    /// path to this — its peers come from announces, PEX and inbound streams.
-    ///
-    /// # Errors
-    ///
-    /// [`ActionError::NotFound`], or [`ActionError::BadInput`] when the
-    /// torrent is not running (paused, or no router yet).
     #[cfg(test)]
     pub(crate) fn add_peer(
         &mut self,
@@ -1010,18 +658,10 @@ where
         Ok(())
     }
 
-    /// Number of hosted torrents.
     pub(crate) fn count(&self) -> usize {
         self.torrents.len()
     }
 
-    /// Add a torrent from its `.torrent` bytes: parse, lay out and verify its
-    /// storage, persist state, and register it. Returns the info-hash.
-    ///
-    /// # Errors
-    ///
-    /// [`AddError`] if the bytes do not parse, the torrent is already hosted,
-    /// or persistence fails.
     pub(crate) fn add_torrent(
         &mut self,
         bytes: &[u8],
@@ -1032,9 +672,6 @@ where
         if self.torrents.contains_key(&info_hash) {
             return Err(AddError::Duplicate);
         }
-        // Not the same torrent, but the same place on disk. The name is a
-        // stranger's text on its way to a terminal and a log line, so it is
-        // scrubbed here, once, for both.
         if self
             .torrents
             .values()
@@ -1045,14 +682,9 @@ where
         let num_pieces = u32::try_from(meta.pieces.len()).unwrap_or(u32::MAX);
         let priorities = vec![1u8; meta.files.len()];
 
-        // Registered with nothing yet, and marked as scanning: the initial pass
-        // over whatever is already on disk is the caller's to run without the
-        // lock, and the engine waits for it. A torrent re-added over a finished
-        // download is exactly the case that used to hold the daemon still.
         let hosted = Hosted {
             meta: meta.clone(),
             have: Bitfield::empty(num_pieces),
-            // Nothing claimed and nothing confirmed; the scan below sets both.
             verified: Bitfield::empty(num_pieces),
             priorities,
             uploaded: 0,
@@ -1072,13 +704,10 @@ where
                 Wanted::Running
             },
             sequential: options.sequential,
-            // The listing's order is add order, and this is the add.
             added: now_unix_millis(),
             up_rate: 0.0,
             down_rate: 0.0,
             rate_mark: None,
-            // Recomputed by the rebalance that follows the initial scan.
-            // No per-torrent override until one is set; the daemon's applies.
             seed_ratio_milli: 0,
             idle_since: None,
             scanning: true,
@@ -1088,11 +717,6 @@ where
         let torrent_path = self.state_dir.join(format!("{hex}.torrent"));
         atomic_write(&torrent_path, bytes).map_err(AddError::Io)?;
         if let Err(e) = self.write_resume(&info_hash, &hosted) {
-            // The pair is the unit: a `.torrent` with no resume file beside it
-            // is not a torrent this daemon can load, and leaving one behind
-            // turns a failed add into a file that looks like a half-added
-            // torrent for ever. Best-effort, because the disk that just refused
-            // a write may refuse this too — but then nothing was added either.
             let _ = fs::remove_file(&torrent_path);
             return Err(AddError::Io(e));
         }
@@ -1108,14 +732,6 @@ where
         ))
     }
 
-    /// Add a magnet link: parse it, persist the URI, and queue it for
-    /// metadata fetching (the caller spawns the fetch thread). Returns the
-    /// info-hash.
-    ///
-    /// # Errors
-    ///
-    /// [`AddError`] on an unparseable magnet, a duplicate, or a filesystem
-    /// error persisting the URI.
     pub(crate) fn add_magnet(&mut self, uri: &str) -> Result<[u8; 20], AddError> {
         let magnet = Magnet::parse(uri).map_err(AddError::Magnet)?;
         let info_hash = magnet.info_hash;
@@ -1138,8 +754,6 @@ where
         Ok(info_hash)
     }
 
-    /// Claim a pending magnet for fetching. `true` exactly once per entry, so
-    /// callers spawn at most one fetch thread each.
     pub(crate) fn claim_fetch(&mut self, info_hash: &[u8; 20]) -> bool {
         match self.pending.get_mut(info_hash) {
             Some(pending) if !pending.claimed => {
@@ -1150,19 +764,10 @@ where
         }
     }
 
-    /// Every pending magnet's info-hash (for spawning fetchers at startup).
     pub(crate) fn pending_hashes(&self) -> Vec<[u8; 20]> {
         self.pending.keys().copied().collect()
     }
 
-    /// Scan jobs for torrents that came back from disk needing re-verification
-    /// — those whose resume file claimed pieces it could not confirm.
-    ///
-    /// They are already marked as scanning by [`load_one`](Registry::load_one),
-    /// so nothing can start them in the meantime; the caller runs each job
-    /// unlocked and reports through [`finish_scan`](Registry::finish_scan), as
-    /// with any other scan. Normally empty, because a clean run leaves the two
-    /// sets equal.
     pub(crate) fn pending_scans(&self) -> Vec<ScanJob> {
         self.torrents
             .iter()
@@ -1176,8 +781,6 @@ where
             .collect()
     }
 
-    /// Record what a metadata-fetch round managed, so `clove list` can show
-    /// it. A no-op for a magnet that resolved or was removed mid-round.
     pub(crate) fn note_fetch_round(
         &mut self,
         info_hash: &[u8; 20],
@@ -1196,9 +799,6 @@ where
         }
     }
 
-    /// The context a fetch round needs, or `None` when the magnet is gone
-    /// (fetch thread should exit) wrapped as the outer Option, and the inner
-    /// `None` when there is simply no network yet (sleep and retry).
     #[allow(
         clippy::option_option,
         reason = "the two Nones mean different things: gone vs. not-yet"
@@ -1214,14 +814,6 @@ where
         }))
     }
 
-    /// Promote a fetched magnet: add the synthesized `.torrent` bytes through
-    /// the normal path (persist, go live), and only then drop the pending entry
-    /// and its URI file.
-    ///
-    /// # Errors
-    ///
-    /// [`AddError`] from the underlying [`add_torrent`](Registry::add_torrent),
-    /// with the pending magnet left intact.
     pub(crate) fn complete_magnet(
         &mut self,
         info_hash: &[u8; 20],
@@ -1233,11 +825,6 @@ where
         Ok(job)
     }
 
-    /// Pause or resume a torrent, persisting the change.
-    ///
-    /// # Errors
-    ///
-    /// [`ActionError::NotFound`] or a filesystem error.
     pub(crate) fn set_paused(
         &mut self,
         info_hash: &[u8; 20],
@@ -1265,13 +852,6 @@ where
         write_resume_file(&self.state_dir, info_hash, &resume).map_err(ActionError::Io)
     }
 
-    /// Set per-file priorities (one byte per file, `0` skip / `1` normal /
-    /// `2` high), persisting the change. Returns the number of files.
-    ///
-    /// # Errors
-    ///
-    /// [`ActionError::NotFound`], [`ActionError::BadInput`] if the count or a
-    /// value is wrong, or a filesystem error.
     pub(crate) fn set_priorities(
         &mut self,
         info_hash: &[u8; 20],
@@ -1291,9 +871,6 @@ where
         }
         let count = priorities.len();
         hosted.priorities = priorities;
-        // The engine first, then the disk. A live torrent that kept picking
-        // pieces the user just told it to skip is the whole of this bug, and
-        // it is not fixed by persisting the choice for next time.
         if let Some(live) = &hosted.live {
             live.torrent
                 .set_piece_priorities(&hosted.meta.piece_priorities(&hosted.priorities));
@@ -1303,14 +880,6 @@ where
         Ok(count)
     }
 
-    /// Switch a torrent between rarest-first and sequential piece selection
-    /// (SCOPE §3), persisting the choice. A live torrent picks up the change
-    /// immediately; nothing in flight is cancelled.
-    ///
-    /// # Errors
-    ///
-    /// [`ActionError::NotFound`], or a filesystem error writing the resume
-    /// file.
     pub(crate) fn set_sequential(
         &mut self,
         info_hash: &[u8; 20],
@@ -1328,17 +897,6 @@ where
         write_resume_file(&self.state_dir, info_hash, &resume).map_err(ActionError::Io)
     }
 
-    /// Claim a torrent for re-verification and hand back the pass to run.
-    ///
-    /// The caller runs [`ScanJob::run`] with the registry unlocked and then
-    /// reports back through [`finish_scan`](Registry::finish_scan) — which it
-    /// must do even on failure, or the torrent stays marked as scanning and
-    /// never starts again.
-    ///
-    /// # Errors
-    ///
-    /// [`ActionError::NotFound`], or [`ActionError::BadInput`] if the torrent is
-    /// running or already being scanned.
     pub(crate) fn begin_verify(&mut self, info_hash: &[u8; 20]) -> Result<ScanJob, ActionError> {
         let downloads_dir = self.downloads_dir.clone();
         let preallocate = self.limits.preallocate;
@@ -1365,13 +923,6 @@ where
         })
     }
 
-    /// Publish the result of a [`ScanJob`]: adopt the have-set, persist it, and
-    /// bring the torrent live if it should be. Returns the verified piece count.
-    ///
-    /// # Errors
-    ///
-    /// [`ActionError::NotFound`] if the torrent was removed while the pass ran,
-    /// or the pass's own filesystem error.
     pub(crate) fn finish_scan(
         &mut self,
         job: &ScanJob,
@@ -1379,56 +930,35 @@ where
     ) -> Result<u32, ActionError> {
         let info_hash = job.info_hash;
         let Some(hosted) = self.torrents.get_mut(&info_hash) else {
-            // Removed while we hashed: nothing to publish, nothing to clear.
             return Err(ActionError::NotFound);
         };
         hosted.scanning = false;
         let have = scanned.map_err(ActionError::Io)?;
-        // A scan is the strongest claim available: every bit in it came from
-        // hashing bytes that were read back off the disk a moment ago. This is
-        // the one place the two sets are equal by construction rather than by
-        // an fsync we have to trust.
         hosted.verified = have.clone();
         hosted.have = have;
         let count = hosted.have.count();
         let resume = hosted.resume(info_hash);
         write_resume_file(&self.state_dir, &info_hash, &resume).map_err(ActionError::Io)?;
-        // Nothing could start it while the scan was in flight, so this is where
-        // an added or freshly-verified torrent starts running.
         self.reconcile();
         Ok(count)
     }
 
-    /// A torrent's full detail as JSON (files, priorities, trackers), or `None`
-    /// if it is not hosted. Live progress is refreshed first.
     pub(crate) fn detail(&mut self, info_hash: &[u8; 20]) -> Option<Value> {
         self.refresh();
         self.torrents.get(info_hash).map(Hosted::to_detail_json)
     }
 
-    /// Persist `hosted`'s resume record.
     fn write_resume(&self, info_hash: &[u8; 20], hosted: &Hosted) -> io::Result<()> {
         write_resume_file(&self.state_dir, info_hash, &hosted.resume(*info_hash))
     }
 
-    /// Remove a torrent, deleting its state files and — if `delete_data` — its
-    /// downloaded files.
-    ///
-    /// # Errors
-    ///
-    /// [`RemoveError::NotFound`] if no such torrent is hosted.
     pub(crate) fn remove(
         &mut self,
         info_hash: &[u8; 20],
         delete_data: bool,
     ) -> Result<(), RemoveError> {
         if self.pending.contains_key(info_hash) {
-            // A magnet still fetching. The file first, then the entry, the
-            // same order as the hosted path below and for the same reason: if
-            // the unlink fails the API says so and the magnet is still there,
-            // rather than gone from memory and back again at the next start.
             remove_file_ok(&self.state_dir.join(format!("{}.magnet", hex(info_hash))))?;
-            // The fetch thread notices the entry is gone and exits.
             self.pending.remove(info_hash);
             return Ok(());
         }
@@ -1436,35 +966,21 @@ where
         if hosted.scanning {
             return Err(RemoveError::Scanning);
         }
-        // Take it offline first so nothing is writing while files disappear.
         self.stop_live(info_hash);
         let hosted = self.torrents.get(info_hash).ok_or(RemoveError::NotFound)?;
         let hex = hex(info_hash);
-        // Delete the state files first and surface a real failure: if they
-        // survive, the torrent would reappear on restart. The in-memory entry
-        // is dropped only once the on-disk state is gone, so a failure here
-        // leaves a consistent registry.
         remove_file_ok(&self.state_dir.join(format!("{hex}.torrent")))?;
         remove_file_ok(&self.state_dir.join(format!("{hex}.resume")))?;
         if delete_data {
             for file in &hosted.meta.files {
-                // Resolved the same way it was written: following a symlinked
-                // component here would delete somebody else's file, which is
-                // the write-side escape pointed the other way and rather less
-                // recoverable.
                 if let Err(e) = clove_core::storage::remove_beneath(&self.downloads_dir, &file.path)
                 {
-                    // The path is the torrent's, so it is a stranger's text on
-                    // its way to a terminal: `check_component` refuses
-                    // separators, `.`, `..` and NUL, and has no opinion about
-                    // `ESC`. See `clove_core::text`.
                     eprintln!(
                         "cloved: not deleting {}: {e}",
                         clove_core::text::scrub(&file.path.join("/"))
                     );
                 }
             }
-            // Best-effort: drop the torrent's now-empty top directory.
             let _ = fs::remove_dir(self.downloads_dir.join(&hosted.meta.name));
         }
         self.torrents.remove(info_hash);
@@ -1472,15 +988,8 @@ where
         Ok(())
     }
 
-    /// The torrents as a JSON array, one object each, in add order.
-    /// Live progress is refreshed first.
     pub(crate) fn list(&mut self) -> Value {
         self.refresh();
-        // Add order, not info-hash order. The map is keyed by hash, so the
-        // listing used to be sorted by a hash — which is to say shuffled, and
-        // reshuffled on every add, so a row moved out from under whoever was
-        // reading it. Ties break on the hash, so the order is total and does
-        // not wobble between calls for torrents added in the same second.
         let mut ordered: Vec<(&[u8; 20], &Hosted)> = self.torrents.iter().collect();
         ordered.sort_by_key(|(info_hash, hosted)| (hosted.added, **info_hash));
         let mut items: Vec<Value> = ordered
@@ -1525,8 +1034,6 @@ where
         Value::Array(items)
     }
 
-    /// Load every previously added torrent from the state directory. A file
-    /// that cannot be loaded is logged and skipped, never fatal.
     fn load_all(&mut self) {
         let Ok(entries) = fs::read_dir(&self.state_dir) else {
             return;
@@ -1541,13 +1048,6 @@ where
                 _ => {}
             }
         }
-        // Torrents first, all of them, because `load_magnet` needs to know
-        // whether a magnet has already been promoted and `read_dir` order says
-        // nothing about which it hands over first. Promotion writes the torrent
-        // before dropping the magnet, so a crash in between leaves both on
-        // disk; without this ordering that came back as the same info-hash in
-        // the torrent list *and* the pending list, listed twice and fetched for
-        // no reason.
         for path in torrents {
             if let Err(e) = self.load_one(&path) {
                 eprintln!("cloved: skipping {}: {e}", path.display());
@@ -1563,10 +1063,6 @@ where
     fn load_magnet(&mut self, path: &Path) -> Result<(), String> {
         let uri = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let magnet = Magnet::parse(uri.trim()).map_err(|e| e.to_string())?;
-        // Already promoted: the torrent is the newer, better-founded record of
-        // the same thing, so the leftover magnet is stale rather than a second
-        // torrent. Removing it here is what keeps a crash mid-promotion from
-        // costing anything at all.
         if self.torrents.contains_key(&magnet.info_hash) {
             let _ = fs::remove_file(path);
             return Ok(());
@@ -1593,10 +1089,6 @@ where
         if resume.info_hash != info_hash {
             return Err("resume file does not match the .torrent".to_owned());
         }
-        // The piece count has to agree too, or every bitfield in the resume
-        // file is measured against a different torrent than the one on disk:
-        // progress, completeness and the have-set handed to the engine all
-        // come out wrong, and quietly.
         if usize::try_from(resume.num_pieces).unwrap_or(usize::MAX) != meta.pieces.len() {
             return Err(format!(
                 "resume file says {} pieces, the .torrent has {}",
@@ -1604,9 +1096,6 @@ where
                 meta.pieces.len()
             ));
         }
-        // Same reasoning as the piece count: a priorities vector measured
-        // against a different file list decides the wrong files are skipped,
-        // and does it silently.
         if resume.priorities.len() != meta.files.len() {
             return Err(format!(
                 "resume file has {} priorities, the .torrent has {} file(s)",
@@ -1618,16 +1107,6 @@ where
             .map_err(|_| "resume have-bitfield is inconsistent".to_owned())?;
         let verified = Bitfield::from_bytes(&resume.verified, resume.num_pieces)
             .map_err(|_| "resume verified-bitfield is inconsistent".to_owned())?;
-        // Only what `verified` covers is publishable. `have` is what we
-        // believed in memory; `verified` is what we last confirmed was on disk
-        // and correct, and the gap between them is exactly what a crash, a
-        // truncated write or a bad sector leaves behind. Publishing `have`
-        // unread — which is what this did — meant announcing, serving and
-        // counting as complete pieces nothing had looked at since.
-        //
-        // The difference is normally empty (the persist loop fsyncs and then
-        // records what it made durable), so this costs a scan only when
-        // something actually went wrong.
         let rescan = have != verified;
         if rescan {
             eprintln!(
@@ -1643,9 +1122,6 @@ where
                 priorities: resume.priorities,
                 uploaded: resume.uploaded,
                 downloaded: resume.downloaded,
-                // Peer counts are live facts, not persisted ones: a torrent
-                // loaded from disk has no engine and therefore no peers until
-                // `refresh` sees one.
                 peers: 0,
                 known_peers: 0,
                 pex_peers: 0,
@@ -1661,17 +1137,12 @@ where
                     Wanted::Running
                 },
                 sequential: resume.sequential,
-                // 0 for anything written before resume v4, which sorts it
-                // ahead of everything added since — true, as it happens.
                 added: resume.added,
                 up_rate: 0.0,
                 down_rate: 0.0,
                 rate_mark: None,
-                // Not persisted: forcing is a statement about right now.
                 seed_ratio_milli: resume.seed_ratio_milli,
                 idle_since: None,
-                // Claimed here so nothing can start the torrent before the scan
-                // publishes; `pending_scans` hands out the job at startup.
                 scanning: rescan,
                 meta,
                 live: None,
@@ -1682,7 +1153,6 @@ where
 }
 
 impl Hosted {
-    /// The picker mode this torrent's engine should run with.
     fn mode(&self) -> Mode {
         if self.sequential {
             Mode::Sequential
@@ -1691,14 +1161,6 @@ impl Hosted {
         }
     }
 
-    /// The state string shown in listings.
-    /// Pieces this torrent is asking for, and how many of those it holds.
-    ///
-    /// Everything user-facing counts against this rather than against the whole
-    /// torrent: a download with files set to skip is finished when the files it
-    /// was told to fetch are, and reporting it at 60% for ever — never
-    /// "seeding", never done — would be describing a job it was told not to do.
-    /// The ratio this torrent is held to: its own if set, else the daemon's.
     fn effective_seed_ratio(&self, default_milli: u64) -> u64 {
         if self.seed_ratio_milli > 0 {
             self.seed_ratio_milli
@@ -1707,13 +1169,6 @@ impl Hosted {
         }
     }
 
-    /// Uploaded over downloaded, in thousandths.
-    ///
-    /// A torrent that downloaded nothing — added complete, or every file
-    /// skipped — has no ratio to speak of, and dividing by zero to get one
-    /// would stop it the instant it served a byte. It reports `0`, so only an
-    /// explicit ratio of 0 (meaning "no limit") applies to it, which is to say
-    /// it seeds until the operator says otherwise.
     fn ratio_milli(&self) -> u64 {
         if self.downloaded == 0 {
             return 0;
@@ -1724,8 +1179,6 @@ impl Hosted {
             .unwrap_or(0)
     }
 
-    /// Whether every piece this torrent was told to fetch is present — which
-    /// is to say, whether it draws on the seed allowance or the download one.
     fn is_complete(&self) -> bool {
         let (wanted, held) = self.wanted_and_held();
         held == wanted
@@ -1758,7 +1211,6 @@ impl Hosted {
         } else if complete {
             "complete"
         } else {
-            // Unpaused but no engine: the router is not connected yet.
             "waiting-for-router"
         }
     }
@@ -1766,16 +1218,12 @@ impl Hosted {
     fn progress(&self) -> f64 {
         let (wanted, held) = self.wanted_and_held();
         if wanted == 0 {
-            // Nothing asked for is nothing outstanding. Reporting 0% for a
-            // torrent with every file skipped would be the one number that
-            // never moves however long it runs.
             1.0
         } else {
             f64::from(held) / f64::from(wanted)
         }
     }
 
-    /// The summary object shown in `list`.
     fn to_json(&self) -> Value {
         let priorities = self
             .priorities
@@ -1801,11 +1249,6 @@ impl Hosted {
                 "peers".to_owned(),
                 Value::UInt(u64::try_from(self.peers).unwrap_or(u64::MAX)),
             ),
-            // Alongside `peers` rather than only in the detail object: the two
-            // are one reading, and "four connected" says nothing without "out
-            // of how many we know of". A listing that carried the first and
-            // not the second could not tell a small swarm from a torrent that
-            // is failing to dial the swarm it has.
             (
                 "known_peers".to_owned(),
                 Value::UInt(u64::try_from(self.known_peers).unwrap_or(u64::MAX)),
@@ -1815,7 +1258,6 @@ impl Hosted {
         ])
     }
 
-    /// The full detail object shown in `show`, adding per-file and tracker info.
     fn to_detail_json(&self) -> Value {
         let files = self
             .meta
@@ -1883,10 +1325,6 @@ impl Hosted {
             ("files".to_owned(), Value::Array(files)),
             ("trackers".to_owned(), Value::Array(trackers)),
         ];
-        // Only present when there is one: an absent key reads as "nothing has
-        // gone wrong", which an empty string does not.
-        // Why a stopped torrent stopped, which is the question its operator
-        // will ask — and the reason `Wanted::Paused` carries one at all.
         if let Wanted::Paused(why) = self.wanted {
             fields.push(("paused_because".to_owned(), Value::from(why.describe())));
         }
@@ -1900,8 +1338,6 @@ impl Hosted {
     }
 }
 
-/// Remove a file, treating "already gone" as success but surfacing any other
-/// error (e.g. a permission problem that would leave stale state behind).
 fn remove_file_ok(path: &Path) -> Result<(), RemoveError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1910,7 +1346,6 @@ fn remove_file_ok(path: &Path) -> Result<(), RemoveError> {
     }
 }
 
-/// Write a resume record atomically to `state/<info-hash>.resume`.
 fn write_resume_file(state_dir: &Path, info_hash: &[u8; 20], resume: &Resume) -> io::Result<()> {
     atomic_write(
         &state_dir.join(format!("{}.resume", hex(info_hash))),
@@ -1918,45 +1353,26 @@ fn write_resume_file(state_dir: &Path, info_hash: &[u8; 20], resume: &Resume) ->
     )
 }
 
-/// Shortest prefix that may stand in for an info-hash.
-///
-/// Four hex characters is 16 bits. That is short enough to type from a listing
-/// and long enough that a collision across the tens of torrents a client hosts
-/// is something you have to go looking for — and when it happens the answer is
-/// [`ResolveError::Ambiguous`], not a guess.
 pub(crate) const MIN_PREFIX: usize = 4;
 
-/// What the whole client is doing right now, for `GET /v1/status`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Totals {
-    /// Bytes per second out, summed over every torrent.
     pub(crate) up_rate: u64,
-    /// Bytes per second in, summed over every torrent.
     pub(crate) down_rate: u64,
-    /// Peers attached across every torrent — the draw on the budget below.
     pub(crate) peers: usize,
-    /// The ceiling those peers come from (`peer_limit`), reported beside them
-    /// because a peer count means nothing without the number it is approaching.
     pub(crate) peer_limit: usize,
 }
 
-/// A torrent that a prefix could have meant.
 #[derive(Debug)]
 pub(crate) struct Candidate {
-    /// Full hex info-hash.
     pub(crate) info_hash: String,
-    /// Its display name, for telling two candidates apart.
     pub(crate) name: String,
 }
 
-/// Why a torrent reference did not name exactly one torrent.
 #[derive(Debug)]
 pub(crate) enum ResolveError {
-    /// Not hex, too short, or longer than an info-hash (400).
     Malformed,
-    /// Well-formed, but no hosted torrent starts with it (404).
     NotFound,
-    /// More than one does (409). Never resolved by picking one.
     Ambiguous(Vec<Candidate>),
 }
 
@@ -1964,28 +1380,6 @@ impl<D: I2pDialer + I2pNamingLookup + Clone + Send + Sync + 'static> Registry<D>
 where
     D::Stream: 'static,
 {
-    /// Resolve an operator's torrent reference — a full info-hash, or a unique
-    /// hex prefix of one — to exactly one info-hash.
-    ///
-    /// Prefixes are git's affordance, and they exist here for the same reason:
-    /// every per-torrent command used to require all forty characters, which is
-    /// fine for the one torrent you just added and unusable for the twentieth.
-    ///
-    /// Two rules make this safe to hand a script. A **full 40-character hash
-    /// keeps its exact-match path** and never consults the table, so anything
-    /// that works today keeps working and cannot start meaning a different
-    /// torrent because of what else got added. And an **ambiguous prefix is an
-    /// error carrying the candidates**, never a choice — the failure mode this
-    /// must not have is `clove remove --data` quietly picking one of two.
-    ///
-    /// Resolution happens here rather than in `clove(1)` because the CLI is a
-    /// one-request client: resolving there means a listing fetch before every
-    /// action, two round trips, and a window in which the answer changes
-    /// between the fetch and the act.
-    ///
-    /// # Errors
-    ///
-    /// [`ResolveError`] — malformed, unmatched, or matching more than one.
     pub(crate) fn resolve(&self, text: &str) -> Result<[u8; 20], ResolveError> {
         if let Some(exact) = parse_info_hash(text) {
             return Ok(exact);
@@ -1996,13 +1390,6 @@ where
         {
             return Err(ResolveError::Malformed);
         }
-        // Linear over a map of tens. A `BTreeMap` range would be asymptotically
-        // nicer and is not worth it: the bound is the number of torrents one
-        // person hosts, and an odd-length prefix makes the byte range fiddly
-        // enough to get subtly wrong.
-        //
-        // Magnets still fetching their metadata are listed and can be removed,
-        // so they answer to a prefix too.
         let found: Vec<[u8; 20]> = self
             .torrents
             .keys()
@@ -2013,20 +1400,12 @@ where
         match found.as_slice() {
             [] => Err(ResolveError::NotFound),
             [one] => Ok(*one),
-            // Names are looked up only here: the answer an operator needs from
-            // an ambiguous prefix is which torrents it hit, and the resolving
-            // path that succeeds should not pay to build that.
             many => Err(ResolveError::Ambiguous(
                 many.iter().map(|ih| self.candidate(ih)).collect(),
             )),
         }
     }
 
-    /// Client-wide totals for `GET /v1/status`: current up and down rates in
-    /// bytes per second, peers attached, and the budget those peers come from.
-    ///
-    /// One refresh for the whole answer, so the rates here and the ones in the
-    /// listing are the same reading rather than two a moment apart.
     pub(crate) fn totals(&mut self) -> Totals {
         self.refresh();
         let mut totals = Totals {
@@ -2046,18 +1425,10 @@ where
         totals
     }
 
-    /// Whether this info-hash is a magnet still waiting for its metadata.
-    ///
-    /// Such an entry is listed, resolvable and removable, but has no engine and
-    /// no file list, so every other operation has nothing to act on. The
-    /// distinction exists so those can say *why* rather than claiming the
-    /// torrent does not exist — which, for something `clove list` is showing,
-    /// is just untrue.
     pub(crate) fn is_pending(&self, info_hash: &[u8; 20]) -> bool {
         self.pending.contains_key(info_hash)
     }
 
-    /// One resolution candidate: its hash, and the name that tells it apart.
     fn candidate(&self, info_hash: &[u8; 20]) -> Candidate {
         let full = hex(info_hash);
         let name = self.torrents.get(info_hash).map_or_else(
@@ -2076,7 +1447,6 @@ where
     }
 }
 
-/// Parse a 40-char lowercase-hex info-hash into 20 bytes.
 pub(crate) fn parse_info_hash(text: &str) -> Option<[u8; 20]> {
     if text.len() != 40 {
         return None;
@@ -2099,7 +1469,6 @@ fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-/// Lowercase-hex encode.
 pub(crate) fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -2110,18 +1479,8 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Write `bytes` to `path` atomically: a sibling temp file, fsynced, then
-/// renamed over `path` (atomic on the same filesystem).
-///
-/// The temp name carries this process's pid and is opened `create_new`, the
-/// way `write_private_file` in `main.rs` does it. A fixed `<path>.tmp` opened
-/// with truncation let two daemons on one data directory interleave: one
-/// truncates the temp the other has just fsynced, and the other renames the
-/// half-written file into place. The instance lock makes that pairing
-/// unlikely; this makes it harmless.
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
-    // A temp left by an earlier crash of this pid would fail create_new below.
     let _ = fs::remove_file(&tmp);
     {
         let mut file = fs::OpenOptions::new()
@@ -2132,9 +1491,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()?;
     }
     fs::rename(&tmp, path)?;
-    // The rename is atomic, but it only survives a power cut once the
-    // directory entry itself is on the disk. Best-effort: filesystems that
-    // refuse to fsync a directory leave us exactly where we were.
     if let Some(dir) = path.parent() {
         let _ = fs::File::open(dir).and_then(|handle| handle.sync_all());
     }
@@ -2170,13 +1526,10 @@ mod tests {
         }
     }
 
-    /// Deterministic multi-piece content and a real single-file `.torrent`.
     fn fixture(name: &str) -> (Vec<u8>, Vec<u8>) {
         fixture_sized(name, 3 * BLOCK_LEN + 100)
     }
 
-    /// [`fixture`] with a chosen length, which is what makes two torrents
-    /// with the same name but different info-hashes buildable.
     fn fixture_sized(name: &str, len: u32) -> (Vec<u8>, Vec<u8>) {
         let content: Vec<u8> = (0..len)
             .map(|i| u8::try_from(i % 251).unwrap_or(0))
@@ -2208,7 +1561,6 @@ mod tests {
         }
     }
 
-    /// A complete core-level seeder serving `bytes` behind a demux on `net`.
     fn spawn_seeder(net: &MockNet, content: &[u8], bytes: &[u8]) -> (DestHash, TempDir) {
         let meta = MetaInfo::parse(bytes).unwrap();
         let dir = TempDir::new("seed");
@@ -2232,17 +1584,10 @@ mod tests {
         let demux = InboundDemux::new(8);
         demux.register(&torrent);
         let _accept = demux.run(ep);
-        // Keep the torrent alive for the test's duration.
         std::mem::forget(torrent);
         (dest, dir)
     }
 
-    /// Add a torrent the way the daemon does: register it, run its initial scan
-    /// with the registry not held, publish the result.
-    ///
-    /// The two halves exist because that scan hashes whatever is already on disk
-    /// and must not happen under the lock; a test that only called the first
-    /// half would leave the torrent stuck in "verifying" and never started.
     fn add_and_scan(registry: &mut Registry<MockDialer>, bytes: &[u8]) -> [u8; 20] {
         let (info_hash, job) = registry
             .add_torrent(bytes, AddOptions::default())
@@ -2283,7 +1628,6 @@ mod tests {
         let info_hash = add_and_scan(&mut registry, &bytes);
         registry.add_peer(&info_hash, seed_dest).unwrap();
 
-        // Poll the registry's own view until the download completes.
         let deadline = Instant::now() + Duration::from_secs(20);
         while first_progress(&mut registry) < 1.0 {
             assert!(Instant::now() < deadline, "download did not complete");
@@ -2292,8 +1636,6 @@ mod tests {
         registry.persist_progress();
         drop(registry);
 
-        // A fresh registry (daemon restart) sees the completed state from
-        // the persisted resume file alone.
         let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
         assert_eq!(reopened.count(), 1);
         assert!((first_progress(&mut reopened) - 1.0).abs() < f64::EPSILON);
@@ -2316,7 +1658,6 @@ mod tests {
         );
         let info_hash = add_and_scan(&mut registry, &bytes);
 
-        // Live: an operator peer is accepted.
         registry.add_peer(&info_hash, DestHash([0xEE; 32])).unwrap();
 
         registry.set_paused(&info_hash, true).unwrap();
@@ -2351,14 +1692,11 @@ mod tests {
         let info_hash = {
             let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
             let info_hash = add_and_scan(&mut registry, &bytes);
-            // Rarest-first is the default; nothing is claimed until asked.
             assert_eq!(sequential_flag(&mut registry, &info_hash), Some(false));
             registry.set_sequential(&info_hash, true).unwrap();
             assert_eq!(sequential_flag(&mut registry, &info_hash), Some(true));
             info_hash
         };
-        // A fresh registry over the same data dir reads the flag back out of
-        // the resume file — the point of putting it in the format at all.
         let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
         assert_eq!(sequential_flag(&mut reopened, &info_hash), Some(true));
         reopened.set_sequential(&info_hash, false).unwrap();
@@ -2372,14 +1710,6 @@ mod tests {
             .and_then(Value::as_bool)
     }
 
-    /// The defect the first live swarm run walked into: a magnet whose
-    /// tracker name will not resolve produced no output whatsoever. Nine
-    /// minutes of `fetching-metadata`, no log line, nothing in `clove list`
-    /// beyond the word itself — so "the name is unknown to this router",
-    /// "the tracker returned nothing" and "peers were dialed and none served"
-    /// were one indistinguishable state.
-    ///
-    /// A round that fails must say which stage failed and why.
     #[test]
     fn a_metadata_fetch_that_fails_says_which_stage_and_why() {
         let net = MockNet::new();
@@ -2398,8 +1728,6 @@ mod tests {
             "magnet-b64".to_owned(),
         );
 
-        // The mock network has no name registered for this tracker, which is
-        // what an address book that has never heard of a host looks like.
         let uri = format!(
             "magnet:?xt=urn:btih:{}&dn=nope&tr=http%3A%2F%2Fnobody.i2p%2Fannounce",
             hex(&info_hash)
@@ -2419,7 +1747,6 @@ mod tests {
             "the reason must name the stage and the host, got: {error}"
         );
 
-        // And it reaches the operator without reading the daemon's stderr.
         let listed = registry.list();
         let entry = listed
             .as_array()
@@ -2452,7 +1779,6 @@ mod tests {
         let info_hash = meta.info_hash.0;
         let (seed_dest, _seed_dir) = spawn_seeder(&net, &content, &bytes);
 
-        // A mock tracker that always returns the seeder.
         let tracker_ep = net.endpoint();
         net.register_name("tracker.i2p", tracker_ep.dest());
         std::thread::spawn(move || {
@@ -2492,7 +1818,6 @@ mod tests {
         assert!(registry.claim_fetch(&info_hash));
         assert!(!registry.claim_fetch(&info_hash), "claim is once-only");
 
-        // Drive the fetch loop by hand (the daemon thread does the same).
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut rounds = 0;
         loop {
@@ -2501,9 +1826,6 @@ mod tests {
             rounds += 1;
             let (found, round) = crate::try_fetch_round(&ctx, info_hash, true);
             registry.note_fetch_round(&info_hash, rounds, &round);
-            // A round that has not resolved the magnet yet must still have
-            // said what it tried, since that is the only thing an operator
-            // watching a stalled fetch has to go on.
             let listed = registry.list();
             let pending = listed
                 .as_array()
@@ -2520,9 +1842,6 @@ mod tests {
                 );
             }
             if let Some(bytes) = found {
-                // Same two steps as the daemon's fetch thread: promote, then run
-                // and publish the initial scan. Skipping the second would leave
-                // the torrent marked as verifying and it would never start.
                 let job = registry.complete_magnet(&info_hash, &bytes).unwrap();
                 let scanned = job.run();
                 registry.finish_scan(&job, scanned).unwrap();
@@ -2530,10 +1849,8 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        // Promoted: pending gone, fetch_context reports it.
         assert!(registry.fetch_context(&info_hash).is_none());
 
-        // And the promoted torrent downloads to completion.
         let deadline = Instant::now() + Duration::from_secs(20);
         while first_progress(&mut registry) < 1.0 {
             assert!(
@@ -2554,7 +1871,6 @@ mod tests {
         };
         let resume_path = data.0.join(format!("state/{}.resume", hex(&info_hash)));
 
-        // Reopening as-is finds it.
         assert_eq!(
             Registry::<MockDialer>::open(&data.0, Limits::default())
                 .unwrap()
@@ -2562,9 +1878,6 @@ mod tests {
             1
         );
 
-        // Now claim a different piece count. Every bitfield in the file is
-        // sized against that number, so the entry has to be refused rather
-        // than loaded and measured against the wrong torrent.
         let good = Resume::decode(&fs::read(&resume_path).unwrap()).unwrap();
         let mut bad = good.clone();
         bad.num_pieces = good.num_pieces + 1;
@@ -2579,8 +1892,6 @@ mod tests {
             "a resume file describing a different torrent was loaded anyway"
         );
 
-        // And the good one still loads, so the check is about the mismatch and
-        // not about rejecting resume files in general.
         fs::write(&resume_path, good.encode()).unwrap();
         assert_eq!(
             Registry::<MockDialer>::open(&data.0, Limits::default())
@@ -2590,15 +1901,6 @@ mod tests {
         );
     }
 
-    /// A resume file that claims pieces it cannot vouch for does not get to
-    /// hand them to the engine.
-    ///
-    /// `have` is what clove believed in memory; `verified` is what it last
-    /// confirmed was on disk. Loading published `have` and never read
-    /// `verified` at all, so a file edited to claim everything — or one written
-    /// before a crash, or one whose data rotted since — came back as a torrent
-    /// that announced those pieces, served them on request, and called itself
-    /// complete, without anything having hashed a byte.
     #[test]
     fn a_resume_file_cannot_claim_pieces_the_disk_does_not_back() {
         let (_content, bytes) = fixture("forged-demo");
@@ -2609,7 +1911,6 @@ mod tests {
         };
         let resume_path = data.0.join(format!("state/{}.resume", hex(&info_hash)));
 
-        // Nothing is on disk, so the honest state is "no pieces".
         let honest = Resume::decode(&fs::read(&resume_path).unwrap()).unwrap();
         assert_eq!(
             honest.have.iter().copied().max(),
@@ -2617,8 +1918,6 @@ mod tests {
             "fixture holds nothing"
         );
 
-        // Forge `have` into "I hold everything", keeping `verified` honest —
-        // the shape of a crash, and of a hand-edited state file.
         let mut forged = honest.clone();
         let full = {
             let mut bits = vec![0u8; clove_core::resume::bitfield_len(honest.num_pieces)];
@@ -2637,9 +1936,6 @@ mod tests {
             "unverified pieces were published to the engine"
         );
 
-        // And it is claimed for a scan, so the pieces are recovered rather than
-        // simply forgotten — a torrent whose data really is there must not have
-        // to be re-added by hand.
         assert_eq!(
             registry.pending_scans().len(),
             1,
@@ -2647,9 +1943,6 @@ mod tests {
         );
     }
 
-    /// Forging both halves is refused outright: `verified` is a subset of
-    /// `have` by construction, so a file where it is not was not written by
-    /// anything that understood the format.
     #[test]
     fn a_resume_file_whose_verified_exceeds_have_is_refused() {
         let (_content, bytes) = fixture("subset-demo");
@@ -2663,7 +1956,7 @@ mod tests {
         let good = Resume::decode(&fs::read(&resume_path).unwrap()).unwrap();
         let mut bad = good.clone();
         bad.verified = vec![0u8; clove_core::resume::bitfield_len(good.num_pieces)];
-        bad.verified[0] = 0x80; // verified piece 0, which `have` does not hold
+        bad.verified[0] = 0x80;
         fs::write(&resume_path, bad.encode()).unwrap();
         assert!(
             Resume::decode(&fs::read(&resume_path).unwrap()).is_err(),
@@ -2678,8 +1971,6 @@ mod tests {
         );
     }
 
-    /// A priorities vector measured against a different file list decides the
-    /// wrong files are skipped — silently, now that priorities do something.
     #[test]
     fn a_resume_file_with_the_wrong_priority_count_is_skipped() {
         let (_content, bytes) = fixture("prio-count-demo");
@@ -2711,13 +2002,6 @@ mod tests {
         );
     }
 
-    /// A failure against a peer must not record *which* peer.
-    ///
-    /// A tracker chooses the peers we dial, so it chooses which destinations
-    /// end up written next to our torrent — and this text is not merely logged,
-    /// it is kept and served by `clove list`. `SECURITY.md` puts a peer's
-    /// destination reaching "logs, error messages, or the local API" in the
-    /// leak class, and this reached all three.
     #[test]
     fn a_peer_that_fails_is_not_named_in_the_recorded_error() {
         let net = MockNet::new();
@@ -2725,8 +2009,6 @@ mod tests {
         let meta = MetaInfo::parse(&bytes).unwrap();
         let info_hash = meta.info_hash.0;
 
-        // A tracker that hands back one peer nobody is listening for, so the
-        // dial fails and the round records why.
         let dead_peer = DestHash([0x5A; 32]);
         let tracker_ep = net.endpoint();
         net.register_name("tracker.i2p", tracker_ep.dest());
@@ -2780,22 +2062,12 @@ mod tests {
             !error.contains(label),
             "the peer's b32 label is in: {error}"
         );
-        // What it is *for* survives: the stage, and how many were tried.
         assert!(error.contains("peer"), "the stage is missing from: {error}");
 
-        // And the same through the API, which is where it actually travels.
         let listed = registry.list().encode();
         assert!(!listed.contains(label), "a peer address reached the API");
     }
 
-    /// A promotion that fails leaves the magnet exactly where it was.
-    ///
-    /// The old order dropped the pending entry and deleted its `.magnet` file
-    /// *first*, so a failure after that point had destroyed the recoverable
-    /// state and registered nothing in its place: gone from memory, gone from
-    /// disk, no torrent, and a restart finding neither. The magnet is the only
-    /// record of what the user asked for, and it is not the promotion's to
-    /// spend before the replacement exists.
     #[test]
     fn a_failed_promotion_leaves_the_magnet_recoverable() {
         let data = TempDir::new("promote-fail");
@@ -2806,8 +2078,6 @@ mod tests {
         let magnet_path = data.0.join(format!("state/{}.magnet", hex(&info_hash)));
         assert!(magnet_path.is_file(), "the magnet was persisted");
 
-        // Promote with bytes that are not a torrent: `add_torrent` fails, and
-        // everything about the magnet must survive it.
         assert!(
             registry
                 .complete_magnet(&info_hash, b"not a torrent")
@@ -2818,18 +2088,10 @@ mod tests {
         assert!(magnet_path.is_file(), "the magnet file was deleted anyway");
         assert_eq!(registry.count(), 0, "nothing was registered");
 
-        // And a restart still finds it, which is the part that matters after a
-        // crash rather than an error return.
         let reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
         assert_eq!(reopened.pending_hashes(), vec![info_hash]);
     }
 
-    /// A crash between writing the torrent and dropping the magnet leaves both
-    /// on disk. The torrent wins, and the stale magnet is cleaned up.
-    ///
-    /// Without this the same info-hash came back in the torrent list *and* the
-    /// pending list — listed twice, and a metadata fetch spawned for something
-    /// already fully known.
     #[test]
     fn a_leftover_magnet_beside_its_torrent_is_dropped() {
         let (_content, bytes) = fixture("leftover-demo");
@@ -2839,7 +2101,6 @@ mod tests {
             add_and_scan(&mut registry, &bytes)
         };
 
-        // The state promotion passes through, if it stops half way.
         let magnet_path = data.0.join(format!("state/{}.magnet", hex(&info_hash)));
         fs::write(
             &magnet_path,
@@ -2859,9 +2120,6 @@ mod tests {
         );
     }
 
-    /// Two torrents, one `name`, is two engines writing the same files at
-    /// different offsets. The second is refused, whichever door it comes in
-    /// by: a plain add, or a magnet whose metadata just arrived.
     #[test]
     fn a_torrent_whose_name_is_already_hosted_is_refused() {
         let data = TempDir::new("name-clash");
@@ -2883,7 +2141,6 @@ mod tests {
             "the refusal does not name the clash: {err}"
         );
         assert_eq!(registry.count(), 1);
-        // Nothing of the refused torrent reached the state directory.
         assert!(
             !data
                 .0
@@ -2892,8 +2149,6 @@ mod tests {
             "the refused torrent's metainfo was persisted"
         );
 
-        // The magnet path goes through the same gate, and the magnet stays
-        // pending rather than being spent on a torrent that was refused.
         registry
             .add_magnet(&format!("magnet:?xt=urn:btih:{}", hex(&second_hash)))
             .expect("add magnet");
@@ -2903,23 +2158,16 @@ mod tests {
         ));
         assert_eq!(registry.pending_hashes(), vec![second_hash]);
 
-        // A different name with the same shape is fine, so the check is on
-        // the name and not on something else the two have in common.
         let (_, other) = fixture_sized("other-name", 3 * BLOCK_LEN + 200);
         add_and_scan(&mut registry, &other);
         assert_eq!(registry.count(), 2);
     }
 
-    /// A torrent whose files are being hashed cannot be removed until the
-    /// pass publishes: the unlocked scan job would recreate what the removal
-    /// deleted, and then find nothing to report to.
     #[test]
     fn a_torrent_being_verified_is_not_removable_until_the_scan_publishes() {
         let data = TempDir::new("remove-scanning");
         let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
         let (_, bytes) = fixture("scanning-remove");
-        // Registered and marked as scanning, the scan not yet run: the
-        // window `DELETE ?data=1` used to land in.
         let (info_hash, job) = registry
             .add_torrent(&bytes, AddOptions::default())
             .expect("add");
@@ -2938,7 +2186,6 @@ mod tests {
             "the refusal deleted the state file"
         );
 
-        // Once the pass has published, the removal goes through, files and all.
         let scanned = job.run();
         registry.finish_scan(&job, scanned).expect("publish");
         registry
@@ -2951,14 +2198,9 @@ mod tests {
         );
     }
 
-    /// Removing a pending magnet deletes its file before its entry, so a
-    /// failed unlink leaves the magnet listed rather than gone until the
-    /// next restart brings it back.
     #[test]
     fn a_pending_magnet_whose_file_cannot_be_removed_stays_pending() {
         use std::os::unix::fs::PermissionsExt;
-        // Root bypasses directory permission checks; the unlink below would
-        // succeed and the test would prove nothing.
         if rustix::process::geteuid().is_root() {
             eprintln!("skipping: running as root, directory permissions are not enforced");
             return;
@@ -2980,25 +2222,17 @@ mod tests {
             "the magnet was dropped from memory although its file survived"
         );
 
-        // With the directory writable again the removal completes.
         registry.remove(&info_hash, false).expect("remove");
         assert!(registry.pending_hashes().is_empty());
         assert!(!state.join(format!("{}.magnet", hex(&info_hash))).exists());
     }
 
-    /// The temp file is this process's own, not a fixed name any writer of
-    /// the same target would open with truncation.
     #[test]
     fn atomic_write_uses_a_private_temp_name() {
         let data = TempDir::new("atomic-tmp");
         let target = data.0.join("state.resume");
-        // What the old fixed name would have been. Left in place by "another
-        // writer"; if this write went through it, it would be truncated and
-        // renamed away.
         let fixed = data.0.join("state.resume.tmp");
         fs::write(&fixed, b"another writer's half-written temp").unwrap();
-        // And a leftover of *our* own pid, from a crash: it must not make the
-        // write fail, and it must not be trusted either.
         let ours = data
             .0
             .join(format!("state.resume.{}.tmp", std::process::id()));
@@ -3030,13 +2264,9 @@ mod tests {
     fn parse_info_hash_rejects_bad() {
         assert!(parse_info_hash("short").is_none());
         assert!(parse_info_hash(&"g".repeat(40)).is_none());
-        assert!(parse_info_hash(&"A".repeat(40)).is_none()); // uppercase not accepted
+        assert!(parse_info_hash(&"A".repeat(40)).is_none());
     }
 
-    /// Magnets are how a test picks the info-hash it wants: a `.torrent`'s is
-    /// SHA-1 of its info dict and cannot be chosen, but `xt=urn:btih:` is
-    /// whatever we write. That is what makes the ambiguous case testable at
-    /// all.
     fn add_magnet_named(registry: &mut Registry<MockDialer>, hash_hex: &str, name: &str) {
         registry
             .add_magnet(&format!("magnet:?xt=urn:btih:{hash_hex}&dn={name}"))
@@ -3055,13 +2285,8 @@ mod tests {
         add_magnet_named(&mut registry, &b, "second");
         add_magnet_named(&mut registry, &c, "third");
 
-        // A full hash resolves to itself, and is the one form that never
-        // consults the table — so it cannot start meaning a different torrent
-        // because of what else got added.
         assert_eq!(hex(&registry.resolve(&a).expect("exact")), a);
 
-        // A prefix that names exactly one torrent resolves to it, at the
-        // shortest accepted length and beyond.
         assert_eq!(hex(&registry.resolve("bbbb").expect("unique")), c);
         assert_eq!(hex(&registry.resolve("bbbb3333").expect("longer")), c);
         assert_eq!(
@@ -3069,15 +2294,12 @@ mod tests {
             a
         );
 
-        // The failure this must never have: two candidates and a choice made.
         match registry.resolve("aaaa") {
             Err(ResolveError::Ambiguous(candidates)) => {
                 assert_eq!(candidates.len(), 2);
                 let mut names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
                 names.sort_unstable();
                 assert_eq!(names, ["first", "second"]);
-                // The candidates carry full hashes, so the operator can retype
-                // one of them without going back to `clove list`.
                 for candidate in &candidates {
                     assert_eq!(candidate.info_hash.len(), 40);
                 }
@@ -3085,20 +2307,13 @@ mod tests {
             _ => panic!("an ambiguous prefix must not resolve"),
         }
 
-        // Well-formed but matching nothing.
         assert!(matches!(
             registry.resolve("cccc"),
             Err(ResolveError::NotFound)
         ));
-        // A *full* hash that names nothing still resolves: the exact path
-        // answers "what hash is this", and whether a torrent by that name
-        // exists is the action's question, answered with the same 404. Keeping
-        // the two separate is what lets a full hash skip the table entirely.
         let unknown = "9".repeat(40);
         assert_eq!(hex(&registry.resolve(&unknown).expect("exact")), unknown);
 
-        // Malformed: too short to be worth guessing from, not hex, longer than
-        // an info-hash, or the uppercase `parse_info_hash` already refuses.
         for bad in [
             "",
             "a",
@@ -3113,7 +2328,6 @@ mod tests {
                 "{bad:?} should be malformed"
             );
         }
-        // The boundary itself is accepted rather than refused.
         assert_eq!(MIN_PREFIX, 4);
         assert!(!matches!(
             registry.resolve("aaaa"),
@@ -3126,9 +2340,6 @@ mod tests {
         let data = TempDir::new("order");
         let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
 
-        // Added in a deliberate order; their info-hashes are SHA-1 of the info
-        // dict and so land in whatever order they land in. Before this, the
-        // listing was that order — reshuffled on every add.
         let names = ["third", "first", "second"];
         let mut added = Vec::new();
         for name in names {
@@ -3148,12 +2359,9 @@ mod tests {
             "the listing must be in the order torrents were added"
         );
 
-        // Stable across calls, which is what stops a row moving under the
-        // cursor of whoever is reading it.
         let again = registry.list();
         assert_eq!(listed.encode(), again.encode());
 
-        // Adding one puts it last and disturbs nothing before it.
         let (_, bytes) = fixture("fourth");
         add_and_scan(&mut registry, &bytes);
         let listed = registry.list();
@@ -3165,15 +2373,9 @@ mod tests {
             .collect();
         assert_eq!(order, ["third", "first", "second", "fourth"]);
 
-        // The reason `added` is milliseconds and not seconds: these were all
-        // added inside the same second, and at one-second resolution they
-        // shared a timestamp, fell through to the info-hash tie-break, and
-        // came out shuffled — which is the exact failure the field exists to
-        // fix, and what any scripted bulk add would hit every time.
         assert_eq!(added.len(), 3);
     }
 
-    /// Every torrent's state, in listing order — what an operator sees.
     fn states(registry: &mut Registry<MockDialer>) -> Vec<String> {
         registry
             .list()
@@ -3197,7 +2399,6 @@ mod tests {
             hashes.push(add_and_scan(&mut registry, &bytes));
         }
 
-        // Without a session nothing runs, and the router is the reason.
         assert_eq!(states(&mut registry), ["waiting-for-router"; 5]);
 
         let ep = net.endpoint();
@@ -3209,11 +2410,8 @@ mod tests {
             "leecher-b64".to_owned(),
         );
 
-        // All of them, not a subset: what bounds the client is the peer
-        // budget, not a count of torrents.
         assert_eq!(states(&mut registry), ["downloading"; 5]);
 
-        // Pausing stops exactly one torrent and starts nothing in its place.
         registry.set_paused(&hashes[0], true).expect("pause");
         assert_eq!(
             states(&mut registry),
@@ -3226,15 +2424,12 @@ mod tests {
             ]
         );
 
-        // And resuming brings back that one, displacing nothing.
         registry.set_paused(&hashes[0], false).expect("resume");
         assert_eq!(states(&mut registry), ["downloading"; 5]);
 
-        // Removing one leaves the others where they were.
         registry.remove(&hashes[3], false).expect("remove");
         assert_eq!(states(&mut registry), ["downloading"; 4]);
 
-        // Losing the session takes everything offline for the one reason.
         registry.detach_network();
         assert_eq!(states(&mut registry), ["waiting-for-router"; 4]);
     }
@@ -3243,7 +2438,6 @@ mod tests {
     fn a_seeding_torrent_stops_at_its_ratio_and_says_why() {
         let data = TempDir::new("ratio");
         let limits = Limits {
-            // 2.0, as thousandths.
             seed_ratio_milli: 2000,
             ..Limits::default()
         };
@@ -3251,8 +2445,6 @@ mod tests {
         let (_, bytes) = fixture("seeded");
         let info_hash = add_and_scan(&mut registry, &bytes);
 
-        // A torrent with no engine is not seeding, so nothing applies to it
-        // however lopsided its counters are.
         {
             let hosted = registry.torrents.get_mut(&info_hash).expect("hosted");
             hosted.downloaded = 1000;
@@ -3267,22 +2459,18 @@ mod tests {
             "an offline torrent must not be stopped for its ratio"
         );
 
-        // The ratio arithmetic itself, in thousandths and exact.
         {
             let hosted = &registry.torrents[&info_hash];
             assert_eq!(hosted.ratio_milli(), 5000);
             assert_eq!(hosted.effective_seed_ratio(2000), 2000);
         }
 
-        // A torrent that downloaded nothing has no ratio to exceed — it was
-        // added complete — and reports 0 rather than dividing by zero.
         {
             let hosted = registry.torrents.get_mut(&info_hash).expect("hosted");
             hosted.downloaded = 0;
             assert_eq!(hosted.ratio_milli(), 0);
         }
 
-        // A per-torrent ratio wins over the daemon's, and 0 means "follow it".
         {
             let hosted = registry.torrents.get_mut(&info_hash).expect("hosted");
             hosted.seed_ratio_milli = 500;
@@ -3291,9 +2479,6 @@ mod tests {
             assert_eq!(hosted.effective_seed_ratio(2000), 2000);
         }
 
-        // Raising the limit on a torrent stopped for its ratio restarts it —
-        // otherwise the operator raises it, nothing happens, and why is
-        // invisible.
         {
             let hosted = registry.torrents.get_mut(&info_hash).expect("hosted");
             hosted.downloaded = 1000;
@@ -3303,8 +2488,6 @@ mod tests {
         registry.set_seed_ratio(&info_hash, 9000).expect("raise");
         assert_eq!(registry.torrents[&info_hash].wanted, Wanted::Running);
 
-        // But an operator's pause is not undone by it: only the daemon's own
-        // stop is reversible this way.
         {
             let hosted = registry.torrents.get_mut(&info_hash).expect("hosted");
             hosted.wanted = Wanted::Paused(Why::Operator);
@@ -3315,8 +2498,6 @@ mod tests {
             Wanted::Paused(Why::Operator)
         );
 
-        // The reason reaches the operator, which is the whole point of
-        // carrying it on the state rather than beside it.
         {
             let hosted = registry.torrents.get_mut(&info_hash).expect("hosted");
             hosted.wanted = Wanted::Paused(Why::SeedIdle);
@@ -3329,11 +2510,6 @@ mod tests {
             Some("stopped: no peers for the idle limit")
         );
 
-        // And it survives a restart, which is when the question actually gets
-        // asked. Written the way `enforce_seed_limits` writes it — the
-        // periodic `persist_progress` would skip this torrent, since it has no
-        // engine, which is exactly why the stop path persists for itself
-        // rather than leaving it to the next tick.
         let hosted = &registry.torrents[&info_hash];
         registry
             .write_resume(&info_hash, hosted)
@@ -3356,9 +2532,6 @@ mod tests {
         let (_, bytes) = fixture("rated");
         add_and_scan(&mut registry, &bytes);
 
-        // A torrent with no engine reports no rate, and the first refresh
-        // takes a baseline rather than dividing a lifetime total by a tick —
-        // which would report a week's average as the current speed.
         let listed = registry.list();
         let first = &listed.as_array().expect("an array")[0];
         assert_eq!(
@@ -3382,9 +2555,6 @@ mod tests {
 
     #[test]
     fn a_prefix_reaches_a_hosted_torrent_too() {
-        // The pending map is only half the picture: the resolver has to see
-        // fully added torrents, which is where every command but `remove`
-        // actually operates.
         let data = TempDir::new("resolve-hosted");
         let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
         let (_, bytes) = fixture("resolvable");
@@ -3395,7 +2565,6 @@ mod tests {
         let prefix = &full[..6];
         assert_eq!(registry.resolve(prefix).expect("prefix"), info_hash);
 
-        // And it stops resolving once the torrent is gone.
         registry.remove(&info_hash, false).expect("remove");
         assert!(matches!(
             registry.resolve(prefix),

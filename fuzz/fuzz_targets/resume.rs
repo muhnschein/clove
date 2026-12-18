@@ -1,8 +1,6 @@
-//! Fuzz resume decoding: a corrupt or hostile state file must be refused,
-//! never trusted into inconsistent piece accounting.
 #![no_main]
+use clove_core::resume::{Resume, bitfield_len};
 use libfuzzer_sys::fuzz_target;
-use clove_core::resume::{bitfield_len, Resume};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(state) = Resume::decode(data) {
