@@ -2442,6 +2442,33 @@ mod tests {
     }
 
     #[test]
+    fn a_same_length_file_altered_while_unopenable_loses_only_the_bad_piece() {
+        let net = MockNet::new();
+        let data = TempDir::new("unopenable-altered");
+        let (mut registry, info_hash) = hosted_with_data(&data, "unopenable-altered");
+        let blocker = block_the_file(&data, "unopenable-altered");
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
+
+        fs::remove_dir_all(&blocker).unwrap();
+        let mut altered = fixture("unopenable-altered").0;
+        altered[0] ^= 0xFF;
+        fs::write(&blocker, altered).unwrap();
+        registry.persist_progress();
+        run_the_one_recheck(&mut registry, &info_hash);
+        assert_eq!(
+            state_and_have(&mut registry, &info_hash),
+            ("downloading".to_owned(), 3)
+        );
+        assert!(!registry.torrents[&info_hash].have.has(0));
+
+        registry.detach_network();
+        drop(registry);
+        let mut reopened = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        assert_eq!(state_and_have(&mut reopened, &info_hash).1, 3);
+    }
+
+    #[test]
     fn a_recheck_that_cannot_read_the_files_keeps_the_torrent_stopped() {
         let net = MockNet::new();
         let data = TempDir::new("unopenable-again");
