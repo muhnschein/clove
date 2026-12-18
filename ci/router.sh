@@ -28,7 +28,9 @@ def unavailable_outside(number):
 
 
 lines = open(sys.argv[1], errors="replace").read().splitlines()
-call = re.compile(r"^(?:\[pid\s+\d+\]\s*|\d+\s+)?\[\s*(\d+)\]\s*([a-z0-9_]+)\(")
+call = re.compile(
+    r"^(?:\[pid\s+\d+\]\s*|\d+\s+)?\[\s*(\d+)\]\s*(<\.\.\.\s+)?([a-z0-9_]+)(?:\(|\s+resumed>)"
+)
 
 installed = re.compile(r"seccomp\(SECCOMP_SET_MODE_FILTER\b.*\)\s*=\s*0$")
 cut = next((i for i, l in enumerate(lines) if installed.search(l)), None)
@@ -43,8 +45,9 @@ for line in lines[cut + 1:]:
     m = call.match(line)
     if not m:
         continue
-    name = m.group(2)
-    seen[name] += 1
+    name = m.group(3)
+    if not m.group(2):
+        seen[name] += 1
     result = refused.search(line)
     if result:
         denied[name, result.group(1)] += 1
@@ -99,6 +102,8 @@ self_test() {
     printf '%s\n1  [%s] getppid() = -1 EPERM (Operation not permitted)\n' "$installed" "$nr" >"$tmp/eperm.txt"
     printf '%s\n1  [%s] getppid() = -1 ENOSYS (Function not implemented)\n' "$installed" "$nr" >"$tmp/enosys.txt"
     printf '%s\n1  [%s] close(3) = -1 ENOSYS (Function not implemented)\n' "$installed" "$close_nr" >"$tmp/close.txt"
+    printf '%s\n1  [%s] getppid( <unfinished ...>\n2  [%s] getppid() = 1\n1  [%s] <... getppid resumed>) = -1 EPERM (Operation not permitted)\n' \
+        "$installed" "$nr" "$nr" "$nr" >"$tmp/resumed.txt"
 
     status=0
     expect() {
@@ -143,6 +148,7 @@ PY
     expect 1 "a trace whose filter install failed" "never installed" analyze_trace "$tmp/failed-install.txt"
     expect 0 "a trace with no refusals" "permits every call" analyze_trace "$tmp/clean.txt"
     expect 1 "an EPERM refusal" "getppid EPERM x1" analyze_trace "$tmp/eperm.txt"
+    expect 1 "an EPERM refusal on a line strace resumed" "getppid EPERM x1" analyze_trace "$tmp/resumed.txt"
     expect 1 "an ENOSYS refusal of a call this system has" "getppid ENOSYS x1" \
         analyze_trace "$tmp/enosys.txt"
     expect 1 "an ENOSYS refusal of a call that fails here for its arguments" "close ENOSYS x1" \
