@@ -32,6 +32,11 @@ jobs:
       - run: ./ci/check-dicts.sh
       - run: ./ci/check-scan-coverage.sh --self-test
       - run: cargo build --workspace --locked
+      - name: Give the suites a caller config they must not read
+        run: |
+          mkdir -p "$RUNNER_TEMP/caller/clove"
+          printf 'unknown_test_key 1\n' > "$RUNNER_TEMP/caller/clove/clove.conf"
+          echo "XDG_CONFIG_HOME=$RUNNER_TEMP/caller" >> "$GITHUB_ENV"
       - run: ./ci/smoke.sh
       - run: ./ci/chaos.sh
       - run: sudo apt-get update && sudo apt-get install -y strace || true

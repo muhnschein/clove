@@ -12,8 +12,9 @@ clove="$root/target/debug/clove"
 work=$(mktemp -d)
 XDG_DATA_HOME="$work/data"
 XDG_RUNTIME_DIR="$work/run"
-export XDG_DATA_HOME XDG_RUNTIME_DIR
-mkdir -p "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
+XDG_CONFIG_HOME="$work/config"
+export XDG_DATA_HOME XDG_RUNTIME_DIR XDG_CONFIG_HOME
+mkdir -p "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/clove"
 sock="$XDG_RUNTIME_DIR/clove.sock"
 daemon_pid=""
 
@@ -49,11 +50,10 @@ expect_status() {
     [ "$got" = "$want" ] || fail "$what: expected exit $want, got $got"
 }
 
-DEAD_SAM_PORT=1
+printf 'sam_address 127.0.0.1:1\n' > "$XDG_CONFIG_HOME/clove/clove.conf"
 
 start_daemon() {
-    printf 'sam_address 127.0.0.1:%s\n' "$DEAD_SAM_PORT" > "$work/smoke.conf"
-    timeout 60 "$cloved" -c "$work/smoke.conf" >"$work/daemon.log" 2>&1 &
+    timeout 60 "$cloved" >"$work/daemon.log" 2>&1 &
     daemon_pid=$!
     i=0
     until timeout 5 "$clove" status >/dev/null 2>&1; do
@@ -128,7 +128,7 @@ expect_router_state "waiting-for-router"
 
 echo "smoke: a second daemon on the same data_dir refuses to start"
 set +e
-timeout 20 "$cloved" -c "$work/smoke.conf" >"$work/second.log" 2>&1
+timeout 20 "$cloved" >"$work/second.log" 2>&1
 code=$?
 set -e
 [ "$code" -ne 0 ] || fail "a second cloved on the same data_dir started"
