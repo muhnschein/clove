@@ -192,6 +192,7 @@ struct Hosted {
     pex_peers: u64,
     banned_peers: usize,
     storage_error: Option<String>,
+    start_error: Option<String>,
     inbound_peers: u64,
     announces_ok: u32,
     announces_failed: u32,
@@ -442,8 +443,9 @@ where
 
         let mut start = Vec::new();
         let mut stop = Vec::new();
-        for (info_hash, hosted) in &self.torrents {
+        for (info_hash, hosted) in &mut self.torrents {
             if matches!(hosted.wanted, Wanted::Paused(_)) || hosted.scanning {
+                hosted.start_error = None;
                 stop.push(*info_hash);
             } else {
                 start.push(*info_hash);
@@ -456,6 +458,9 @@ where
         for info_hash in start {
             if let Err(e) = self.start_live(&info_hash) {
                 eprintln!("cloved: starting {}: {e}", hex(&info_hash));
+                if let Some(hosted) = self.torrents.get_mut(&info_hash) {
+                    hosted.start_error = Some(format!("opening the download files: {e}"));
+                }
             }
         }
     }
@@ -538,6 +543,9 @@ where
         for info_hash in hashes {
             self.stop_live(&info_hash);
         }
+        for hosted in self.torrents.values_mut() {
+            hosted.start_error = None;
+        }
         self.network = None;
         self.persist_progress();
     }
@@ -597,6 +605,7 @@ where
             _maintenance: maintenance,
             stats_base: (hosted.uploaded, hosted.downloaded),
         });
+        hosted.start_error = None;
         Ok(())
     }
 
@@ -765,6 +774,7 @@ where
             pex_peers: 0,
             banned_peers: 0,
             storage_error: None,
+            start_error: None,
             inbound_peers: 0,
             announces_ok: 0,
             announces_failed: 0,
@@ -1439,6 +1449,7 @@ where
                 pex_peers: 0,
                 banned_peers: 0,
                 storage_error: None,
+                start_error: None,
                 inbound_peers: 0,
                 announces_ok: 0,
                 announces_failed: 0,
@@ -1522,6 +1533,8 @@ impl Hosted {
             "paused"
         } else if self.live.is_some() {
             if complete { "seeding" } else { "downloading" }
+        } else if self.start_error.is_some() {
+            "storage-error"
         } else if complete {
             "complete"
         } else {
@@ -1645,7 +1658,7 @@ impl Hosted {
         if let Some(why) = &self.last_announce_error {
             fields.push(("last_announce_error".to_owned(), Value::from(why.clone())));
         }
-        if let Some(why) = &self.storage_error {
+        if let Some(why) = self.start_error.as_ref().or(self.storage_error.as_ref()) {
             fields.push(("storage_error".to_owned(), Value::from(why.clone())));
         }
         Value::Object(fields)
@@ -2252,6 +2265,103 @@ mod tests {
             .and_then(|item| item.get("state").and_then(|s| s.as_str().map(String::from)));
         assert_eq!(state.as_deref(), Some("waiting-for-router"));
         assert!(registry.add_peer(&info_hash, DestHash([0xEE; 32])).is_err());
+    }
+
+    fn state_and_storage_error(
+        registry: &mut Registry<MockDialer>,
+        info_hash: &[u8; 20],
+    ) -> (String, Option<String>) {
+        let detail = registry.detail(info_hash).expect("still hosted");
+        (
+            detail
+                .get("state")
+                .and_then(Value::as_str)
+                .expect("a state")
+                .to_owned(),
+            detail
+                .get("storage_error")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        )
+    }
+
+    fn unopenable(registry: &mut Registry<MockDialer>, info_hash: &[u8; 20]) {
+        let (state, why) = state_and_storage_error(registry, info_hash);
+        assert_eq!(state, "storage-error");
+        let why = why.expect("the detail names the storage error");
+        assert!(
+            why.starts_with("opening the download files: "),
+            "storage_error {why:?}"
+        );
+        assert!(registry.torrents[info_hash].live.is_none());
+    }
+
+    #[test]
+    fn a_torrent_whose_files_cannot_be_opened_says_so_and_starts_once_they_can() {
+        let net = MockNet::new();
+        let (_content, bytes) = fixture("unopenable-demo");
+        let data = TempDir::new("unopenable");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        let blocker = data.0.join("downloads").join("unopenable-demo");
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("inside")).unwrap();
+
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
+        registry.persist_progress();
+        unopenable(&mut registry, &info_hash);
+
+        fs::remove_dir_all(&blocker).unwrap();
+        registry.persist_progress();
+        assert_eq!(
+            state_and_storage_error(&mut registry, &info_hash),
+            ("downloading".to_owned(), None)
+        );
+        assert!(registry.torrents[&info_hash].live.is_some());
+    }
+
+    #[test]
+    fn a_complete_torrent_whose_files_cannot_be_opened_is_not_called_complete() {
+        let net = MockNet::new();
+        let data = TempDir::new("unopenable-complete");
+        let (mut registry, info_hash) = hosted_with_data(&data, "unopenable-complete");
+        let blocker = data.0.join("downloads").join("unopenable-complete");
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("inside")).unwrap();
+
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
+    }
+
+    #[test]
+    fn an_unopenable_torrent_that_is_paused_or_offline_drops_the_storage_error() {
+        let net = MockNet::new();
+        let (_content, bytes) = fixture("unopenable-paused");
+        let data = TempDir::new("unopenable-paused");
+        let mut registry = Registry::<MockDialer>::open(&data.0, Limits::default()).unwrap();
+        let info_hash = add_and_scan(&mut registry, &bytes);
+        let blocker = data.0.join("downloads").join("unopenable-paused");
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("inside")).unwrap();
+
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
+        registry.set_paused(&info_hash, true).unwrap();
+        assert_eq!(
+            state_and_storage_error(&mut registry, &info_hash),
+            ("paused".to_owned(), None)
+        );
+        registry.set_paused(&info_hash, false).unwrap();
+        unopenable(&mut registry, &info_hash);
+
+        registry.detach_network();
+        assert_eq!(
+            state_and_storage_error(&mut registry, &info_hash),
+            ("waiting-for-router".to_owned(), None)
+        );
+        attach_mock_network(&mut registry, &net);
+        unopenable(&mut registry, &info_hash);
     }
 
     #[test]
