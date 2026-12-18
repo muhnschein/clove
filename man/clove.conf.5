@@ -252,7 +252,12 @@ torrent_peer_limit 12
 .Ed
 .Pp
 A system-wide instance with a fixed socket path, so a service manager and its
-users agree on where to find it:
+users agree on where to find it.
+A system-wide
+.Nm make Cm install
+writes this file to
+.Pa /etc/clove/clove.conf
+for the system unit and keeps an existing one:
 .Bd -literal -offset indent
 data_dir /var/lib/clove
 api_socket /run/clove/clove.sock

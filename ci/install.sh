@@ -1,0 +1,80 @@
+#!/bin/sh
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+    echo "install: FAIL: $*" >&2
+    exit 1
+}
+
+stage_install() {
+    make -s -C "$root" install DESTDIR="$1" PREFIX="$2" SYSCONFDIR="$3" \
+        >"$work/make.log" 2>&1 || {
+        cat "$work/make.log" >&2
+        fail "make install DESTDIR=$1 PREFIX=$2 SYSCONFDIR=$3"
+    }
+}
+
+unit_key() {
+    sed -n "s/^$2=//p" "$1"
+}
+
+expect_line() {
+    printf '%s\n' "$1" | grep -qxF "$2" || fail "$3: expected the line '$2' in: $1"
+}
+
+expect_order() {
+    first=$(grep -nF "$2" "$1" | head -n 1 | cut -d: -f1)
+    second=$(grep -nF "$3" "$1" | head -n 1 | cut -d: -f1)
+    [ -n "$first" ] || fail "make install never printed '$2'"
+    [ -n "$second" ] || fail "make install never printed '$3'"
+    [ "$first" -lt "$second" ] || fail "make install printed '$3' before '$2'"
+}
+
+echo "install: clean system install"
+stage="$work/clean"
+stage_install "$stage" /usr/local /etc
+unit="$stage/usr/local/lib/systemd/system/clove.service"
+conf="$stage/etc/clove/clove.conf"
+[ -f "$unit" ] || fail "no system unit at $unit"
+[ "$(unit_key "$unit" ExecStart)" = "/usr/local/bin/cloved -c /etc/clove/clove.conf" ] \
+    || fail "unexpected ExecStart: $(unit_key "$unit" ExecStart)"
+[ "$(unit_key "$unit" ReadOnlyPaths)" = "/etc/clove" ] \
+    || fail "unexpected ReadOnlyPaths: $(unit_key "$unit" ReadOnlyPaths)"
+[ -f "$conf" ] || fail "no system config at $conf"
+[ "$(stat -c '%a' "$conf")" = 644 ] || fail "system config mode is $(stat -c '%a' "$conf")"
+expect_order "$work/make.log" "installed $conf" "systemctl daemon-reload && systemctl enable --now clove"
+
+checked=$("$stage/usr/local/bin/cloved" -C -c "$conf") || fail "cloved -C rejected the shipped config"
+expect_line "$checked" "  data_dir   /var/lib/$(unit_key "$unit" StateDirectory)" \
+    "data_dir is the unit's StateDirectory"
+expect_line "$checked" "  api_socket /run/$(unit_key "$unit" RuntimeDirectory)/clove.sock" \
+    "api_socket is in the unit's RuntimeDirectory"
+
+echo "install: reinstall keeps the administrator's config"
+printf 'peer_limit 80\n' >>"$conf"
+cp "$conf" "$work/edited.conf"
+stage_install "$stage" /usr/local /etc
+cmp -s "$conf" "$work/edited.conf" || fail "reinstall changed $conf"
+expect_order "$work/make.log" "kept the existing $conf" "systemctl enable --now clove"
+
+echo "install: SYSCONFDIR places the config where the unit reads it"
+stage="$work/sysconfdir"
+stage_install "$stage" /usr/local /opt/clove/etc
+unit="$stage/usr/local/lib/systemd/system/clove.service"
+[ "$(unit_key "$unit" ExecStart)" = "/usr/local/bin/cloved -c /opt/clove/etc/clove/clove.conf" ] \
+    || fail "unexpected ExecStart: $(unit_key "$unit" ExecStart)"
+cmp -s "$stage/opt/clove/etc/clove/clove.conf" "$root/contrib/systemd/system/clove.conf" \
+    || fail "no shipped config under SYSCONFDIR"
+[ ! -e "$stage/etc" ] || fail "a SYSCONFDIR install wrote to /etc"
+
+echo "install: a user install writes no system config"
+stage="$work/user"
+stage_install "$stage" "$HOME/.local" /etc
+[ -f "$stage$HOME/.local/share/systemd/user/clove.service" ] || fail "no user unit"
+[ ! -e "$stage/etc" ] || fail "a user install wrote to /etc"
+
+echo "install: ok"

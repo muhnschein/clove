@@ -1,5 +1,5 @@
-.PHONY: test smoke chaos router router-trace fmt lint comment-lint man-lint doc-lint fuzz \
-        fuzz-all fuzz-seed fuzz-coverage fuzz-sanitizer-ab install uninstall
+.PHONY: test smoke chaos router router-trace install-test fmt lint comment-lint man-lint \
+        doc-lint fuzz fuzz-all fuzz-seed fuzz-coverage fuzz-sanitizer-ab install uninstall
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
@@ -38,6 +38,9 @@ router:
 router-trace:
 	cargo build --workspace
 	./ci/router.sh --trace
+
+install-test:
+	./ci/install.sh
 
 TARGET ?= bencode
 SECS ?= 60
@@ -88,6 +91,17 @@ install:
 	sed -e 's|@BINDIR@|$(BINDIR)|g' -e 's|@SYSCONFDIR@|$(SYSCONFDIR)|g' \
 		$(UNIT_SRC) > $(DESTDIR)$(UNITDIR)/clove.service
 	chmod 0644 $(DESTDIR)$(UNITDIR)/clove.service
+	@if [ "$(UNIT_KIND)" = system ]; then \
+		install -d $(DESTDIR)$(SYSCONFDIR)/clove; \
+		if [ -e $(DESTDIR)$(SYSCONFDIR)/clove/clove.conf ] || \
+			[ -L $(DESTDIR)$(SYSCONFDIR)/clove/clove.conf ]; then \
+			echo "kept the existing $(DESTDIR)$(SYSCONFDIR)/clove/clove.conf"; \
+		else \
+			install -m 0644 contrib/systemd/system/clove.conf \
+				$(DESTDIR)$(SYSCONFDIR)/clove/clove.conf; \
+			echo "installed $(DESTDIR)$(SYSCONFDIR)/clove/clove.conf"; \
+		fi; \
+	fi
 	@echo
 	@echo "installed the $(UNIT_KIND) unit at $(DESTDIR)$(UNITDIR)/clove.service"
 	@echo "to run clove under it:  $(UNIT_ENABLE)"
