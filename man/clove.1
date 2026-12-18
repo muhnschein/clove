@@ -105,8 +105,11 @@ Talk to the daemon listening on
 instead of the configured socket.
 .It Fl -json
 Print the API's JSON reply unchanged.
-Accepted by every read-only command
-.Pq Cm status , Cm list , Cm show .
+Only the read-only commands
+.Pq Cm status , Cm list , Cm show
+have a JSON reply; any other command refuses
+.Fl -json
+with exit status 2 rather than printing text a script would fail to parse.
 .It Fl h , Fl -help
 Print a command summary and exit.
 .El

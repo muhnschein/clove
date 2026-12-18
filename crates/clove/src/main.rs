@@ -36,13 +36,16 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Fail> {
+    run_with(std::env::args().skip(1))
+}
+
+fn run_with(mut args: impl Iterator<Item = String>) -> Result<(), Fail> {
     let mut socket: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut json = false;
     let mut command: Option<String> = None;
     let mut operands: Vec<String> = Vec::new();
 
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--socket" => {
@@ -72,8 +75,14 @@ fn run() -> Result<(), Fail> {
         config: config_path,
     };
     match command.as_deref() {
-        Some("status") => cmd_status(&where_, json),
-        Some("list") => cmd_list(&where_, json),
+        Some(
+            name @ ("add" | "remove" | "pause" | "resume" | "verify" | "priorities" | "sequential"
+            | "seed-ratio" | "completions"),
+        ) if json => Err(Fail::Usage(format!(
+            "{name} has no --json output; only status, list and show do"
+        ))),
+        Some("status") => cmd_status(&where_, json, &operands),
+        Some("list") => cmd_list(&where_, json, &operands),
         Some("add") => cmd_add(&where_, &operands),
         Some("remove") => cmd_remove(&where_, &operands),
         Some("show") => cmd_show(&where_, json, &operands),
@@ -301,7 +310,18 @@ where
     Ok(())
 }
 
-fn cmd_status(where_: &Where, json: bool) -> Result<(), Fail> {
+fn no_operands(command: &str, operands: &[String]) -> Result<(), Fail> {
+    match operands.first() {
+        None => Ok(()),
+        Some(extra) => Err(Fail::Usage(format!(
+            "{command} takes no arguments, got {:?}",
+            display(extra)
+        ))),
+    }
+}
+
+fn cmd_status(where_: &Where, json: bool, operands: &[String]) -> Result<(), Fail> {
+    no_operands("status", operands)?;
     let (socket, token) = resolve(where_)?;
     let body = request(&socket, &token, "GET", "/v1/status", &[])?;
     if json {
@@ -314,7 +334,8 @@ fn cmd_status(where_: &Where, json: bool) -> Result<(), Fail> {
     Ok(())
 }
 
-fn cmd_list(where_: &Where, json: bool) -> Result<(), Fail> {
+fn cmd_list(where_: &Where, json: bool, operands: &[String]) -> Result<(), Fail> {
+    no_operands("list", operands)?;
     let (socket, token) = resolve(where_)?;
     let body = request(&socket, &token, "GET", "/v1/torrents", &[])?;
     if json {
@@ -554,11 +575,12 @@ fn thousandths(milli: u64) -> String {
 }
 
 fn cmd_completions(operands: &[String]) -> Result<(), Fail> {
-    let shell = operands
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| Fail::Usage("completions needs a shell: bash, zsh, or fish".to_owned()))?;
-    let script = match shell {
+    let [shell] = operands else {
+        return Err(Fail::Usage(
+            "completions needs one shell: bash, zsh, or fish".to_owned(),
+        ));
+    };
+    let script = match shell.as_str() {
         "bash" => include_str!("completions/clove.bash"),
         "zsh" => include_str!("completions/_clove.zsh"),
         "fish" => include_str!("completions/clove.fish"),
@@ -1816,6 +1838,54 @@ mod tests {
         assert!(matches!(resolve(&missing), Err(Fail::Usage(_))));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn invoke(args: &[&str]) -> Result<(), Fail> {
+        let mut all = vec![
+            "--socket",
+            "/nonexistent/clove.sock",
+            "-c",
+            "/nonexistent/clove.conf",
+        ];
+        all.extend_from_slice(args);
+        run_with(all.into_iter().map(str::to_owned))
+    }
+
+    #[test]
+    fn a_wrong_command_line_is_refused_before_the_daemon_is_asked() {
+        for args in [
+            &["status", "--typo"][..],
+            &["status", "extra"],
+            &["list", "extra"],
+            &["list", "--json", "--typo"],
+            &["completions"],
+            &["completions", "bash", "extra"],
+            &["completions", "tcsh"],
+            &["add", "--json", "x.torrent"],
+            &["--json", "pause", "1"],
+            &["remove", "1", "--json"],
+            &["resume", "--all", "--json"],
+            &["verify", "1", "--json"],
+            &["priorities", "1", "1,0", "--json"],
+            &["sequential", "1", "on", "--json"],
+            &["seed-ratio", "1", "2", "--json"],
+            &["completions", "bash", "--json"],
+        ] {
+            let out = invoke(args);
+            assert!(matches!(out, Err(Fail::Usage(_))), "{args:?}: {out:?}");
+        }
+        for args in [
+            &["status"][..],
+            &["list", "--json"],
+            &["show", "1", "--json"],
+        ] {
+            let out = invoke(args);
+            assert!(
+                matches!(&out, Err(Fail::Usage(m)) if m.starts_with("reading /nonexistent/clove.conf")),
+                "{args:?} got as far as the configuration: {out:?}"
+            );
+        }
+        assert!(invoke(&["completions", "zsh"]).is_ok());
     }
 
     #[test]

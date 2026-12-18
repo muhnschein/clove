@@ -328,6 +328,15 @@ code=$?
 set -e
 expect_status "$code" 2 "unknown command"
 
+for wrong in "status --typo" "list extra" "completions bash extra" "add --json $work/demo.torrent"; do
+    set +e
+    run $wrong >/dev/null 2>&1
+    code=$?
+    set -e
+    expect_status "$code" 2 "clove $wrong"
+done
+expect_contains "$(run list)" "no torrents" "add --json was refused before it added anything"
+
 set +e
 timeout 20 "$clove" --socket "$work/nonexistent.sock" status >/dev/null 2>&1
 code=$?
