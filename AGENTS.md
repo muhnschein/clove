@@ -1,106 +1,111 @@
 # AGENTS.md
 
-How to work on clove. Read [README.md](README.md) and [docs/SCOPE.md](docs/SCOPE.md) before the first change. The user's instructions in chat take precedence over this file.
+How to work on clove. What it is: `README.md`, `docs/SCOPE.md`. Read `SECURITY.md` before first change. User's words in chat beat this file.
 
 ## Ground rules
 
-- Find the root cause of a bug. State it and show how to reproduce it.
-- Keep changes small. Leave unrelated refactors and findings for separate work.
-- Check assumptions against the code, tests and [design decisions](docs/DECISIONS.md). Label guesses. If blocked by a real choice, explain the tradeoffs, recommend an option and ask before committing to it.
-- Honour requests for design or investigation only. Flag conflicts with project rules before departing from them.
-
-## Where the code stands
-
-Linux 6.12+ target. Rust toolchain pinned in `rust-toolchain.toml`. I2P only. No clearnet fallback, DNS, outproxies or telemetry.
-
-- `crates/i2pnet` owns IP sockets. Connect only to a loopback SAM bridge. Resolve names through SAM. Keep the mock network available to tests.
-- `crates/clove-core` owns the BitTorrent engine. Keep peers as I2P destinations. Discard non-I2P trackers. Check [the protocol notes](docs/PROTOCOL.i2p-bt) before changing wire behaviour.
-- `crates/cloved` owns daemon state, confinement and the local HTTP API. Keep the Unix socket owner-only and authenticate every request with `X-Clove-Token`.
-- `crates/clove` is the control CLI. Check changes through each affected entry point, including scripts using `--json`.
-
-Preserve three independent protections against leaks. Enforce the network boundary in code even without Landlock, seccomp or systemd. Test daemon confinement separately. Check both units in `contrib/systemd` when changing packaging. Only the system unit can enforce `IPAddressDeny=any`.
-
-Treat peer, tracker, SAM, torrent and resume data as hostile. Cap lengths before allocating. Keep file operations confined beneath the download directory even with symlinks. Forbid unsafe Rust. Keep panics, `unwrap` and `expect` out of production paths.
+- Don't know how to proceed → say "I don't know", stop, ask. Mark guesses as guesses. Unknown beats confident wrong.
+- Bugs: find root cause, state it. Symptom fix ≠ fix.
+- Measure twice, cut once. YAGNI: fight scope creep; meet user's intent minimally, realistically. Good return on cost; no gold-plating, no unasked refactors.
+- Rule here fights task → say so loudly, get user's sign-off before breaking it.
+- Options → lay them out, recommend one with reasons. Implement nothing until user clearly picks.
 
 ## Done means
 
-1. Implement the requested change. Add tests for changed behaviour and a regression test for each bug.
-2. Prove each new test catches the fault. Revert the fix or break the relevant condition in an isolated checkout, observe the expected failure, then verify the fix passes.
-3. Run local checks. Inspect the final diff for unrelated edits, debug output and secrets.
-4. Push and open a draft PR. Verify CI, CodeQL, the SonarCloud quality gate, new-code coverage and scan coverage on the latest commit.
-5. Exercise affected interfaces end to end. Record evidence, risks, mitigations and anything unverified in the PR. Mark ready once applicable checks pass.
+In this order; later step only once earlier ones hold:
 
-For docs-only changes, check commands, links and claims against the repository. State why behavioural tests and runtime evidence do not apply.
+1. Change implemented.
+2. Tests added for it (regression test per bug).
+3. Tests proven to bite: each fails with change reverted or mutated. Report how (e.g. "22/22 mutations caught"); name what headless tests can't prove.
+4. Local checks below green.
+5. PR CI green: ci (test, man, deny), Build (coverage, SonarQube, scan coverage), SonarCloud quality gate (new-code coverage, zero new issues or hotspots), CodeQL.
+6. Device: run affected paths on Linux (see "Device tests"). Give user evidence.
+7. Outline briefly what merging this PR risks and how you mitigated it.
+
+PR opens as draft on first push. Mark ready for review only once steps 1–7 hold and their evidence is posted (visual: project thread; text: PR body).
+
+No runtime test when change can't affect shipped behaviour (docs, tests only). Skip steps 6–7, say why in PR. Docs only → verify commands, links and claims in place of steps 2–3.
+
+Feature reachable from several places (CLI, JSON, local API, daemon restart) → all of them.
+
+## Device tests
+
+- Linux 6.12+ target. Use disposable XDG directories, test identities and fixtures. Never touch user's daemon, keys or downloads.
+- Before/after: same start state, same steps.
+- Clean start → `make smoke` (real daemon and CLI). Storage change → also start from older state, restart, verify pieces. `make chaos` as unprivileged user for crash and failed-write cases.
+- SAM → `make router` (fake bridge). Confinement → `make router-trace` (strace). Say which of Landlock, seccomp and systemd actually ran. Check both system and user units for packaging changes.
+- Fake bridge proves no live interop. Live test only on user's go, test router and controlled peers. Record router version and findings in `docs/PROTOCOL.i2p-bt`.
+- Build already passed same steps → cite that run, no rerun.
+- Privacy: user stays muhnschein, nothing more. Scrub paths, identities, peer destinations, tokens, private keys and raw SAM replies from evidence. Suspected vulnerability → private reporting only (`SECURITY.md`), never public issue.
 
 ## Local checks
 
-Use focused tests while iterating. Before pushing code, run these from the repository root with the pinned toolchain and Python 3.
-
-```sh
-make fmt
-make lint
-cargo test --workspace --locked
-cargo check --manifest-path fuzz/Cargo.toml
-./ci/check-net-deps.sh
-./ci/check-dicts.sh --self-test
-./ci/check-dicts.sh
-./ci/check-scan-coverage.sh --self-test
-make man-lint
-make doc-lint
-```
-
-- `make fmt` checks formatting. `make lint` runs the comment checker and Clippy. `make test` runs workspace tests without a live router. The fuzz crate has a separate manifest.
-- Missing tool or skipped check → report it. Manual validation needs `mandoc`, tracing needs `strace`. Reproduce failures on untouched `main` before blaming the environment.
-- Justify new dependencies, features and transitive cost in [DEPENDENCIES.md](DEPENDENCIES.md). Review `cargo tree -e features`. Keep `rustix`'s network feature off. Update only the intended crate with `cargo update -p <crate>`. Review `Cargo.lock` and check the CI deny job.
-- Pin GitHub Actions by full commit SHA. Keep SonarCloud authentication via GitHub OIDC. Run tests in the read-only coverage job. Give only the scan job permission to request an ID token.
-
-## End-to-end tests
-
-Use temporary XDG directories, disposable data and test identities. Compare before and after from the same starting state. Never run tests against the user's daemon, keys or downloads.
-
-| Change | Evidence |
-| --- | --- |
-| CLI, daemon, API or configuration | `make smoke` exercises both binaries. Check success, refusal, bad input and an unreachable daemon. |
-| Storage, resume or restart | `make chaos` as an unprivileged user. Test old state, interrupted writes and recovery. |
-| SAM or confinement | `make router` uses a fake bridge. Run `make router-trace` to check post-init syscalls. Report which sandbox layers actually ran. |
-| Parser | Add hostile cases in `crates/clove-core/tests` and a fuzz target. Follow [fuzz/README.md](fuzz/README.md). Run e.g. `make fuzz TARGET=bencode SECS=60` with nightly and cargo-fuzz. |
-
-The fake bridge cannot prove live interoperability. For an authorised live run, use a test router and controlled peers. Record router implementation, version and observed behaviour in [the protocol notes](docs/PROTOCOL.i2p-bt). Keep routine tests router-free.
+- Host deps: Rust pinned in `rust-toolchain.toml`, Python 3, make. Missing optional tool (`mandoc`, `strace`) → say which checks skipped.
+- Iterating → run only what change touches: `cargo test -p clove-core <filter>`. Before push: `make fmt`, `make lint`, `cargo test --workspace --locked`, `make man-lint`, `make doc-lint`. No live router needed.
+- Fuzz crate outside workspace: `cargo check --manifest-path fuzz/Cargo.toml`. New parser → hostile cases and fuzz target. Running it needs nightly and cargo-fuzz (`fuzz/README.md`).
+- Local failure → rerun on untouched `main` before calling it environment.
+- Gate red → fix code, never loosen gate. Pin actions by full SHA. Keep OIDC permission in SonarQube job only.
+- I2P only. Only `i2pnet` opens IP sockets, only to loopback SAM. No DNS, clearnet fallback, outproxies or telemetry. Keep this true without sandbox. No unsafe Rust.
+- Peer, tracker, SAM, torrent and resume data = hostile. Check lengths before allocation. Keep writes under download directory even with symlinks.
+- New dependency must earn its keep: well maintained, widely used, builds with pinned Rust. Justify features and transitive cost in `DEPENDENCIES.md`. Targeted `cargo update -p <crate>`, review `Cargo.lock`, run `./ci/check-net-deps.sh`. Keep `rustix` net feature off.
 
 ## New tests
 
-- Assert observable results. Avoid assertions on setup alone, unchecked results and assertions inside loops that might run zero times.
-- Wait for a signal or condition specific to the action under test. A timeout guards against hangs. It cannot prove a channel closed. For races, inject a stall at the suspect point or repeat under load.
-- Tests must pass alone and in parallel. Use private temp directories and dynamically assigned ports. Isolate changes to process-wide state.
-- Fix flaky tests at the cause. Never weaken a gate, loosen assertions or retry to get green. A runner failure before tests start warrants one disclosed rerun.
+Every added or changed test, before push:
 
-## Interfaces and words
+- Honest: fails when behaviour its name claims breaks; "Done means" step 3 proves it. No assert that cannot fail: tautology, check of own setup, assert in branch or loop that may not run, discarded result, timeout read as answer (`timeout(recv) → None` ≠ channel closed).
+- Waits on signal or condition only. No sleep, `pump(N)`, wall-clock assert. Timeout = hang guard: seconds for work of milliseconds. Fixed wait only for "nothing happens", where no event exists; test name says so.
+- Waits for event only step under test makes. Earlier request, stale file or duplicate notification mustn't satisfy it.
+- Parallel-safe: own tempdir, no fixed port or path, shared HOME/XDG, env or cwd change shared with other tests, global state across tests.
+- Runner stalls any thread any time for hundreds of ms: test still passes. Timing-sensitive → repeat under load or inject stall at race point. Say which.
 
-- Preserve CLI exit codes from [clove(1)](man/clove.1). Keep errors short and actionable. Update help, completions and examples with the command.
-- Keep the [local API](man/clove-api.7) under `/v1/`. Check JSON consumers when changing fields. Update [cloved(8)](man/cloved.8) and [clove.conf(5)](man/clove.conf.5) for lifecycle and default changes.
-- Follow [the state format](docs/STATE-FORMAT.md). Read older state. Refuse newer versions without writing. Preserve atomic replacement and piece verification. Bump the format version for a format change and call it out in release notes.
+## UI and words
+
+- CLI exit codes and examples: `man/clove.1`. Change command → update help and completions. Errors short, actionable.
+- Keep `/v1/` JSON stable, Unix socket owner-only, every request authenticated (`X-Clove-Token`). Update `man/clove-api.7`, `man/cloved.8`, `man/clove.conf.5` as affected.
+- State is an API (`docs/STATE-FORMAT.md`). Read older state, refuse newer without writing. Preserve atomic writes and piece verification. Format change → bump format version, headline in release notes.
 
 ## Comments and docs
 
-- No code comments, including Rust doc comments, Python docstrings, TODOs and commented-out code. Applies to source, scripts, build files and configuration. Keep shebangs and the Zsh completion directive. Run `make comment-lint`.
-- Express behaviour through names and tests. No comment archives or explanations hidden in strings. Update relevant contracts and manuals in the same PR.
-- Keep internal docs terse. Short words, fragments OK, exact paths and identifiers. Write plain prose for users. Keep plans, scratch files and raw evidence out of the repo.
+- Caveman-full = drop articles, filler, pleasantries, hedging. Fragments OK, short words. Identifiers, paths, code, errors exact. E.g. "`Cargo.lock` from stable cargo with fallback resolver: no crate newer than `rust-version` allows."
+- No code comments. None: no why, no issue reference, no TODO, no doc comment, no commented-out code; in source, build and config files. Python docstrings included. Names and tests say what code does. `make lint` runs `make comment-lint` (`tools/no_comments.py`).
+- No workarounds for this rule, no write-ups of code workarounds: no comment archive, no notes or doc file standing in for comments, no comment text hidden in strings or names. Only an absolutely critical fact (code breaks or regresses without it) gets written down: project memory, one short sentence each, nothing more.
+- Kept, because a tool reads them: shebang, `#compdef clove` in Zsh completion.
+- `docs/*.md`, this file: caveman-full. What is true now and why; keep constraints. No changelog, bug report, history, story (git's job). Existing prose: rewrite what you touch, not more.
+- `README.md`, manuals, release notes, forum posts: plain prose for users, as short and to the point as possible. Update affected docs in same PR.
+- No plans, research notes, scratch files in repo.
 
 ## Git and PRs
 
-- One branch and PR per task. Stack only on request. Use Conventional Commits for commit and PR titles, e.g. `fix(resume): refuse newer state without rewriting it`.
-- Describe the problem and current fix briefly. Replace stale results. Include test counts, regression proof and relevant redacted output. For performance claims give before/after numbers under identical conditions. End with the model and harness used.
-- Keep identities, peer destinations, API tokens, private keys and raw SAM replies out of evidence. Follow [SECURITY.md](SECURITY.md) for suspected vulnerabilities. Use private reporting only.
-- Merge only on explicit user approval. If `main` moved since the last green run, merge it into the branch and recheck CI. Use a merge commit.
+- One branch, one PR per task. Stacked PR only when asked.
+- Unrelated finding → tell user; separate PR or issue, not this PR.
+- Commit and PR titles: Conventional Commits, plain language, say outcome: `fix(resume): refuse newer state without rewriting it`. Types `feat` `fix` `perf` `refactor` `test` `docs` `ci` `build` `chore`; scope = subsystem (`sam`, `resume`, `cli`, `api`, …). Body says why, plain prose; brief, to the point.
+- PR body: the problem in a sentence or two, then how you fixed it. End with the model and harness that did the work.
+- PR body describes PR as it is now. Updating it → rewrite to current state: no history, no earlier rounds or variants, no earlier runs.
+- Final diff: no debug logging, no leftovers.
+- Evidence shown, not just described (visual: files in project thread; text: PR body):
+  - CLI or API → before/after command and output, scrubbed.
+  - Performance → before/after chart (image), numbers in table beside it.
+  - Non-visual proof (tests, mutations, logs) → text.
+- Evidence never on GitHub: no `evidence/` branches, no uploads to PR, no assets in `main` or PR branch.
+- Flaky test → find and fix cause. Never add retries: pass on second try = defect. Never re-run CI until green and call it done. Never skip test or loosen assert. One re-run OK only for infra failure before any test ran (runner lost, apt mirror timeout); say so.
+- Merge only on user's explicit go. Merge commit, not squash/rebase.
+- Before asking for merge go: `main` moved since PR's last green run → merge `main` in, CI green again. Each PR green alone ≠ merge green.
 
 ## Releases
 
-Only on explicit user approval, from green `main` including SonarCloud. Follow calendar versioning in [SCOPE §9](docs/SCOPE.md). Keep `clove_core::VERSION` and the workspace version aligned, e.g. `2026.08` and `2026.8.0`. Refresh manual examples before tagging `v2026.08` for that release. State and API versions have separate compatibility rules.
+- Only on user's go. Latest `main` commit green first, Sonar included: check main, not just PR.
+- Calendar versioning (`docs/SCOPE.md` §9). Bump `clove_core::VERSION` and workspace `Cargo.toml` together (e.g. `2026.08` and `2026.8.0`). Refresh manual examples. Tag corresponding merge commit (e.g. `v2026.08`).
 
 ## Subagents
 
-Delegate only when authorised, with narrow written scope. Honour the user's model choice. Otherwise choose the least costly capable model. Review delegated work and verify claims against the diff and tests.
+- Delegate only with tight, written scope.
+- Models: only ones on cost/intelligence Pareto frontier ([Artificial Analysis](https://artificialanalysis.ai/), [Slopalytics](https://slopalytics.com/)). Dominated model = don't use. Cheapest frontier model that does the job well. If user names model for task, use that.
+- Cheap-model output gets strong-model review: cheap models dropped facts, inverted conditions.
 
 ## Reporting
 
-Lead with the result. Keep replies terse. State what passed, failed or was skipped and why. Distinguish measured results from assumptions. For ordinary bug reports, search existing GitHub issues first and link matches.
+- Replies to user: caveman-full (see Comments and docs).
+- Lead with result. Say what was verified, what wasn't, what is guess.
+- Non-green step → name it and why. Never hide.
+- Bug report → search GitHub issues first, link match.
