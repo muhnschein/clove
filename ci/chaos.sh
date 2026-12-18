@@ -14,8 +14,10 @@ CYCLES=${CHAOS_CYCLES:-12}
 work=$(mktemp -d)
 XDG_DATA_HOME="$work/data"
 XDG_RUNTIME_DIR="$work/run"
-export XDG_DATA_HOME XDG_RUNTIME_DIR
-mkdir -p "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
+XDG_CONFIG_HOME="$work/config"
+export XDG_DATA_HOME XDG_RUNTIME_DIR XDG_CONFIG_HOME
+mkdir -p "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/clove"
+printf 'sam_address 127.0.0.1:1\n' > "$XDG_CONFIG_HOME/clove/clove.conf"
 state="$XDG_DATA_HOME/clove/state"
 daemon_pid=""
 churn_pid=""
