@@ -123,10 +123,7 @@ class Handler(socketserver.BaseRequestHandler):
         log("command:", command[:90])
 
         if command.startswith("SESSION CREATE"):
-            offered = next(
-                (f[12:] for f in command.split() if f.startswith("DESTINATION=")), ""
-            )
-            log("session reuses the saved key:", offered == i2p_b64(OUR_BLOB))
+            log("session reuses the saved key:", f" DESTINATION={i2p_b64(OUR_BLOB)} " in command)
             sock.sendall(
                 b"SESSION STATUS RESULT=OK DESTINATION="
                 + i2p_b64(OUR_BLOB).encode()
