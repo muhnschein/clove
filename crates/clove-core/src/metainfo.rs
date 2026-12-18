@@ -202,12 +202,10 @@ impl TrackerUrl {
         if rest.contains('#') {
             return None;
         }
-        let (authority, path_and_query) = match rest.find('/') {
-            Some(i) => (&rest[..i], rest[i..].to_owned()),
-            None => match rest.find('?') {
-                Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
-                None => (rest, "/".to_owned()),
-            },
+        let (authority, path_and_query) = match rest.find(['/', '?']) {
+            Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_owned()),
+            Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
+            None => (rest, "/".to_owned()),
         };
         if authority.contains('@') {
             return None;
@@ -532,6 +530,8 @@ mod tests {
         ));
         assert!(is_i2p_tracker("http://opentracker.dg2.i2p:80/announce"));
         assert!(is_i2p_tracker("http://TRACKER.EXAMPLE.I2P/announce"));
+        assert!(is_i2p_tracker("http://tracker.i2p?group=a/b"));
+        assert!(is_i2p_tracker("http://tracker.i2p:80?group=a/b"));
 
         assert!(!is_i2p_tracker("https://tracker.example.i2p/announce"));
         assert!(!is_i2p_tracker("http://tracker.example.org/announce"));
@@ -540,6 +540,8 @@ mod tests {
         assert!(!is_i2p_tracker("http://evil.example@host.i2p/announce"));
         assert!(!is_i2p_tracker("http://example.i2p.example.org/announce"));
         assert!(!is_i2p_tracker("example.i2p/announce"));
+        assert!(!is_i2p_tracker("http://tracker.example.org?x=/.i2p"));
+        assert!(!is_i2p_tracker("http://tracker.example.org?x=a.i2p/b"));
     }
 
     #[test]
