@@ -458,16 +458,16 @@ fn spawn_persist_loop(daemon: &Arc<Daemon>) -> Result<(), String> {
 const FETCH_ROUND_WAIT: Duration = Duration::from_secs(30);
 
 fn spawn_metadata_fetch(daemon: &Arc<Daemon>, info_hash: [u8; 20]) {
-    if !lock(&daemon.registry).claim_fetch(&info_hash) {
+    let Some(generation) = lock(&daemon.registry).claim_fetch(&info_hash) else {
         return;
-    }
+    };
     let shared = Arc::clone(daemon);
     let spawned = spawn_named("metadata-fetch", move || {
         let daemon = shared;
         let mut first_round = true;
         let mut rounds = 0u32;
         loop {
-            let Some(context) = lock(&daemon.registry).fetch_context(&info_hash) else {
+            let Some(context) = lock(&daemon.registry).fetch_context(&info_hash, generation) else {
                 return;
             };
             if let Some(ctx) = context {
@@ -478,17 +478,22 @@ fn spawn_metadata_fetch(daemon: &Arc<Daemon>, info_hash: [u8; 20]) {
                     registry::hex(&info_hash),
                     round.summary()
                 );
-                lock(&daemon.registry).note_fetch_round(&info_hash, rounds, &round);
+                lock(&daemon.registry).note_fetch_round(&info_hash, generation, rounds, &round);
                 if let Some(bytes) = bytes {
-                    let completed = lock(&daemon.registry).complete_magnet(&info_hash, &bytes);
+                    let completed =
+                        lock(&daemon.registry).complete_magnet(&info_hash, generation, &bytes);
                     match completed {
-                        Ok(job) => {
+                        Ok(Some(job)) => {
                             let _ = run_scan(&daemon, &job);
                             eprintln!(
                                 "cloved: magnet {} resolved; torrent added",
                                 registry::hex(&info_hash)
                             );
                         }
+                        Ok(None) => eprintln!(
+                            "cloved: magnet {} was removed during the fetch; metadata discarded",
+                            registry::hex(&info_hash)
+                        ),
                         Err(e) => eprintln!(
                             "cloved: magnet {} fetched but add failed: {e}",
                             registry::hex(&info_hash)
@@ -510,7 +515,7 @@ fn spawn_metadata_fetch(daemon: &Arc<Daemon>, info_hash: [u8; 20]) {
             last_error: Some(format!("could not start the fetch thread: {e}")),
             ..FetchRound::default()
         };
-        lock(&daemon.registry).note_fetch_round(&info_hash, 0, &round);
+        lock(&daemon.registry).note_fetch_round(&info_hash, generation, 0, &round);
     }
 }
 
