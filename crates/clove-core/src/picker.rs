@@ -309,7 +309,12 @@ impl Picker {
         self.debug_check();
     }
 
-    pub fn pick(&mut self, peer_has: &Bitfield, want: usize) -> Vec<BlockRequest> {
+    pub fn pick(
+        &mut self,
+        peer_has: &Bitfield,
+        want: usize,
+        skip: impl Fn(u32, u32) -> bool,
+    ) -> Vec<BlockRequest> {
         let mut out = Vec::new();
         if want == 0 {
             return out;
@@ -329,7 +334,7 @@ impl Picker {
                     break;
                 }
                 let b = block as usize;
-                if prog.received[b] {
+                if prog.received[b] || skip(index, block) {
                     continue;
                 }
                 if !endgame && prog.in_flight[b] > 0 {
@@ -437,7 +442,7 @@ mod tests {
         p.add_bitfield(&field(4, &[0, 1, 3]));
         p.add_bitfield(&field(4, &[0, 3]));
         let peer = field(4, &[0, 1, 2, 3]);
-        let picks = p.pick(&peer, 4);
+        let picks = p.pick(&peer, 4, |_, _| false);
         let order: Vec<u32> = picks.iter().map(|b| b.index).collect();
         assert_eq!(order, vec![2, 1, 0, 3]);
     }
@@ -447,7 +452,7 @@ mod tests {
         let mut p = Picker::new(4, BLOCK_LEN, 4 * u64::from(BLOCK_LEN), Mode::Sequential);
         p.add_bitfield(&field(4, &[0, 1, 2, 3]));
         p.add_bitfield(&field(4, &[3]));
-        let picks = p.pick(&field(4, &[0, 1, 2, 3]), 4);
+        let picks = p.pick(&field(4, &[0, 1, 2, 3]), 4, |_, _| false);
         let order: Vec<u32> = picks.iter().map(|b| b.index).collect();
         assert_eq!(order, vec![0, 1, 2, 3]);
     }
@@ -459,12 +464,12 @@ mod tests {
         let peer = field(4, &[0, 1, 2, 3]);
         p.add_bitfield(&peer);
         p.add_bitfield(&field(4, &[0, 1, 2]));
-        assert_eq!(p.pick(&peer, 1)[0].index, 3);
+        assert_eq!(p.pick(&peer, 1, |_, _| false)[0].index, 3);
         assert_eq!(p.mode(), Mode::RarestFirst);
 
         p.set_mode(Mode::Sequential);
         assert_eq!(p.mode(), Mode::Sequential);
-        assert_eq!(p.pick(&peer, 1)[0].index, 0);
+        assert_eq!(p.pick(&peer, 1, |_, _| false)[0].index, 0);
     }
 
     #[test]
@@ -472,11 +477,11 @@ mod tests {
         let mut p = one_block_pieces(3);
         p.set_endgame_blocks(0);
         let peer = field(3, &[0, 1, 2]);
-        let first = p.pick(&peer, 3);
+        let first = p.pick(&peer, 3, |_, _| false);
         assert_eq!(first.len(), 3);
-        assert!(p.pick(&peer, 3).is_empty());
+        assert!(p.pick(&peer, 3, |_, _| false).is_empty());
         p.block_failed(1, 0);
-        let again = p.pick(&peer, 3);
+        let again = p.pick(&peer, 3, |_, _| false);
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].index, 1);
     }
@@ -486,10 +491,22 @@ mod tests {
         let mut p = one_block_pieces(2);
         assert!(p.in_endgame());
         let peer = field(2, &[0, 1]);
-        let a = p.pick(&peer, 2);
+        let a = p.pick(&peer, 2, |_, _| false);
         assert_eq!(a.len(), 2);
-        let b = p.pick(&peer, 2);
+        let b = p.pick(&peer, 2, |_, _| false);
         assert_eq!(b.len(), 2);
+    }
+
+    #[test]
+    fn skipped_blocks_reserve_nothing_and_leave_their_slot_to_other_blocks() {
+        let mut p = one_block_pieces(3);
+        assert!(p.in_endgame());
+        let peer = field(3, &[0, 1, 2]);
+        assert_eq!(p.pick(&peer, 1, |_, _| false)[0].index, 0);
+        let picks = p.pick(&peer, 2, |index, block| (index, block) == (0, 0));
+        let indices: Vec<u32> = picks.iter().map(|b| b.index).collect();
+        assert_eq!(indices, [1, 2]);
+        assert_eq!(p.in_flight_total(), 3);
     }
 
     #[test]
@@ -498,8 +515,8 @@ mod tests {
         let mut p = Picker::new(2, 2 * BLOCK_LEN, total, Mode::RarestFirst);
         p.set_endgame_blocks(0);
         p.add_bitfield(&field(2, &[0, 1]));
-        let _ = p.pick(&field(2, &[1]), 1);
-        let picks = p.pick(&field(2, &[0, 1]), 1);
+        let _ = p.pick(&field(2, &[1]), 1, |_, _| false);
+        let picks = p.pick(&field(2, &[0, 1]), 1, |_, _| false);
         assert_eq!(picks[0].index, 1, "should finish started piece 1 first");
     }
 
@@ -507,7 +524,7 @@ mod tests {
     fn full_download_lifecycle() {
         let mut p = one_block_pieces(3);
         let peer = field(3, &[0, 1, 2]);
-        let picks = p.pick(&peer, 10);
+        let picks = p.pick(&peer, 10, |_, _| false);
         assert_eq!(picks.len(), 3);
         for (i, b) in picks.iter().enumerate() {
             let complete = p.block_received(b.index, b.begin / BLOCK_LEN);
@@ -516,7 +533,7 @@ mod tests {
             assert!(p.has(b.index), "piece {i}");
         }
         assert!(p.is_complete());
-        assert!(p.pick(&peer, 10).is_empty());
+        assert!(p.pick(&peer, 10, |_, _| false).is_empty());
     }
 
     #[test]
@@ -525,7 +542,7 @@ mod tests {
         assert_eq!(p.started_pieces(), 0, "a fresh picker has started nothing");
 
         let peer = field(4096, &(0..4096).collect::<Vec<_>>());
-        let picks = p.pick(&peer, 3);
+        let picks = p.pick(&peer, 3, |_, _| false);
         assert_eq!(picks.len(), 3);
         assert_eq!(
             p.started_pieces(),
@@ -554,11 +571,11 @@ mod tests {
     fn failed_verification_redownloads() {
         let mut p = one_block_pieces(1);
         let peer = field(1, &[0]);
-        let b = p.pick(&peer, 1);
+        let b = p.pick(&peer, 1, |_, _| false);
         assert!(p.block_received(0, 0));
         p.reset_piece(0);
         assert!(!p.has(0));
-        let again = p.pick(&peer, 1);
+        let again = p.pick(&peer, 1, |_, _| false);
         assert_eq!(again.len(), 1);
         assert_eq!(again[0], b[0]);
     }
@@ -567,7 +584,7 @@ mod tests {
     fn a_late_endgame_block_does_not_reopen_a_held_piece() {
         let mut p = one_block_pieces(1);
         let peer = field(1, &[0]);
-        assert_eq!(p.pick(&peer, 1).len(), 1);
+        assert_eq!(p.pick(&peer, 1, |_, _| false).len(), 1);
         assert!(p.block_received(0, 0), "the first copy completes the piece");
         p.set_have(0);
 
@@ -578,14 +595,14 @@ mod tests {
         assert!(p.has(0), "and must not disturb the piece we hold");
         assert_eq!(p.in_flight_total(), 0);
         p.check_invariants();
-        assert!(p.pick(&peer, 1).is_empty());
+        assert!(p.pick(&peer, 1, |_, _| false).is_empty());
     }
 
     #[test]
     fn resetting_a_held_piece_gives_up_the_have_bit() {
         let mut p = one_block_pieces(2);
         let peer = field(2, &[0, 1]);
-        let _ = p.pick(&peer, 2);
+        let _ = p.pick(&peer, 2, |_, _| false);
         assert!(p.block_received(0, 0));
         p.set_have(0);
         assert!(p.has(0));
@@ -594,7 +611,7 @@ mod tests {
         assert!(!p.has(0));
         assert!(!p.is_complete());
         p.check_invariants();
-        assert!(p.pick(&peer, 2).iter().any(|b| b.index == 0));
+        assert!(p.pick(&peer, 2, |_, _| false).iter().any(|b| b.index == 0));
     }
 
     #[test]
@@ -656,7 +673,7 @@ mod tests {
         p.add_bitfield(&field(4, &[0, 1, 2]));
         p.set_piece_priorities(&[1, 0, 2, 1]);
 
-        let picked = p.pick(&peer, 4);
+        let picked = p.pick(&peer, 4, |_, _| false);
         let indices: Vec<u32> = picked.iter().map(|b| b.index).collect();
         assert!(
             !indices.contains(&1),
@@ -684,7 +701,11 @@ mod tests {
 
         p.set_piece_priorities(&[1, 1, 1]);
         assert!(!p.is_complete());
-        assert!(p.pick(&field(3, &[2]), 1).iter().any(|b| b.index == 2));
+        assert!(
+            p.pick(&field(3, &[2]), 1, |_, _| false)
+                .iter()
+                .any(|b| b.index == 2)
+        );
         p.check_invariants();
     }
 

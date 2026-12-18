@@ -1476,22 +1476,16 @@ fn fill_requests(st: &mut State, idx: usize, out: &mut Vec<Outgoing>) {
     if space == 0 {
         return;
     }
-    let has = st.peers[idx].has.clone();
-    let requests = st.picker.pick(&has, space);
-
-    let mut duplicates = Vec::new();
     let peer = &mut st.peers[idx];
+    let in_flight = &peer.in_flight;
+    let requests = st.picker.pick(&peer.has, space, |index, block| {
+        in_flight.contains_key(&(index, block))
+    });
     let now = Instant::now();
     for req in requests {
-        let block = req.begin / BLOCK_LEN;
-        if peer.in_flight.insert((req.index, block), now).is_none() {
-            out.push((peer.id, peer.out.clone(), Message::Request(req)));
-        } else {
-            duplicates.push((req.index, block));
-        }
-    }
-    for (index, block) in duplicates {
-        st.picker.block_failed(index, block);
+        peer.in_flight
+            .insert((req.index, req.begin / BLOCK_LEN), now);
+        out.push((peer.id, peer.out.clone(), Message::Request(req)));
     }
 }
 
@@ -2670,5 +2664,50 @@ mod tests {
                 "piece {p} mismatch"
             );
         }
+    }
+
+    #[test]
+    fn refill_without_send_keeps_request_deadline() {
+        let meta = real_meta(b"x");
+        let dir = TempDir::new("deadline");
+        let torrent = Torrent::new(
+            &meta,
+            Arc::new(Storage::create(&meta, &dir.0, false).unwrap()),
+            &Bitfield::empty(1),
+            Mode::Sequential,
+            [9; 20],
+        );
+        let (id, _rx) = seat_peer(&torrent, DestHash([1; 32]));
+        torrent.shared.on_message(id, &Message::Have(0));
+        torrent.shared.on_message(id, &Message::Unchoke);
+        let mut st = lock(&torrent.shared.state);
+        let sent = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        *st.peers[0].in_flight.get_mut(&(0, 0)).unwrap() = sent;
+        let mut out = Vec::new();
+        fill_requests(&mut st, 0, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(st.peers[0].in_flight[&(0, 0)], sent);
+    }
+
+    #[test]
+    fn endgame_block_in_flight_on_one_peer_is_still_requested_from_another() {
+        let meta = real_meta(b"x");
+        let dir = TempDir::new("race");
+        let torrent = Torrent::new(
+            &meta,
+            Arc::new(Storage::create(&meta, &dir.0, false).unwrap()),
+            &Bitfield::empty(1),
+            Mode::Sequential,
+            [9; 20],
+        );
+        let (a, _rx_a) = seat_peer(&torrent, DestHash([1; 32]));
+        let (b, _rx_b) = seat_peer(&torrent, DestHash([2; 32]));
+        for id in [a, b] {
+            torrent.shared.on_message(id, &Message::Have(0));
+            torrent.shared.on_message(id, &Message::Unchoke);
+        }
+        let st = lock(&torrent.shared.state);
+        assert_eq!(st.peers.len(), 2);
+        assert!(st.peers.iter().all(|p| p.in_flight.contains_key(&(0, 0))));
     }
 }
