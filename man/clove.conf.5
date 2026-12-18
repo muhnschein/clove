@@ -22,6 +22,14 @@ from a sane default, never to enable basic function: a fresh install against a
 default-configured local router downloads a torrent with no configuration
 written at all.
 .Pp
+Failing to read the default file for any reason but its absence, such as a
+permission error or a directory in its place, stops
+.Xr cloved 8
+and
+.Xr clove 1
+with an error naming the file, as for a file named with
+.Fl c .
+.Pp
 The format is one
 .Ar key value
 pair per line.
