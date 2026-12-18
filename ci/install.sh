@@ -11,27 +11,38 @@ fail() {
 }
 
 stage_install() {
-    make -s -C "$root" install DESTDIR="$1" PREFIX="$2" SYSCONFDIR="$3" \
+    destdir=$1
+    prefix=$2
+    sysconfdir=$3
+    make -s -C "$root" install DESTDIR="$destdir" PREFIX="$prefix" SYSCONFDIR="$sysconfdir" \
         >"$work/make.log" 2>&1 || {
         cat "$work/make.log" >&2
-        fail "make install DESTDIR=$1 PREFIX=$2 SYSCONFDIR=$3"
+        fail "make install DESTDIR=$destdir PREFIX=$prefix SYSCONFDIR=$sysconfdir"
     }
 }
 
 unit_key() {
-    sed -n "s/^$2=//p" "$1"
+    unit_file=$1
+    key=$2
+    sed -n "s/^$key=//p" "$unit_file"
 }
 
 expect_line() {
-    printf '%s\n' "$1" | grep -qxF "$2" || fail "$3: expected the line '$2' in: $1"
+    text=$1
+    line=$2
+    what=$3
+    printf '%s\n' "$text" | grep -qxF "$line" || fail "$what: expected the line '$line' in: $text"
 }
 
 expect_order() {
-    first=$(grep -nF "$2" "$1" | head -n 1 | cut -d: -f1)
-    second=$(grep -nF "$3" "$1" | head -n 1 | cut -d: -f1)
-    [ -n "$first" ] || fail "make install never printed '$2'"
-    [ -n "$second" ] || fail "make install never printed '$3'"
-    [ "$first" -lt "$second" ] || fail "make install printed '$3' before '$2'"
+    log=$1
+    earlier=$2
+    later=$3
+    first=$(grep -nF "$earlier" "$log" | head -n 1 | cut -d: -f1)
+    second=$(grep -nF "$later" "$log" | head -n 1 | cut -d: -f1)
+    [ -n "$first" ] || fail "make install never printed '$earlier'"
+    [ -n "$second" ] || fail "make install never printed '$later'"
+    [ "$first" -lt "$second" ] || fail "make install printed '$later' before '$earlier'"
 }
 
 echo "install: clean system install"
