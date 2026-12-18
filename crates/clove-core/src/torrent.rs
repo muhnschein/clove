@@ -1551,7 +1551,7 @@ fn run_choker(st: &mut State, out: &mut Vec<Outgoing>) {
     }
 }
 
-const METADATA_FRAME: u32 = 16 * 1024 + 256;
+const METADATA_FRAME: u32 = 64 * 1024;
 
 const METADATA_DEADLINE: Duration = Duration::from_secs(120);
 
@@ -2582,6 +2582,38 @@ mod tests {
             .dial(s_dest, Duration::from_secs(5))
             .unwrap();
         fetch_metadata(stream, meta.info_hash.0, *b"-CV0001-clientclient")
+    }
+
+    fn meta_with_piece_count(count: u32) -> MetaInfo {
+        use crate::bencode::{Value, encode};
+        use std::collections::BTreeMap;
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"wide".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(i64::from(BLOCK_LEN)));
+        info.insert(
+            b"pieces".to_vec(),
+            Value::Bytes(vec![0; 20 * count as usize]),
+        );
+        info.insert(
+            b"length".to_vec(),
+            Value::Int(i64::from(count) * i64::from(BLOCK_LEN)),
+        );
+        MetaInfo::from_info_dict(&encode(&Value::Dict(info))).unwrap()
+    }
+
+    #[test]
+    fn metadata_arrives_after_a_bitfield_larger_than_a_metadata_piece() {
+        let meta = meta_with_piece_count(140_000);
+        let fetched = fetch_from_a_clove_peer(&meta, Some(Duration::from_millis(50))).unwrap();
+        assert_eq!(fetched.info_hash, meta.info_hash);
+    }
+
+    #[test]
+    fn a_metadata_fetch_reads_the_bitfield_of_any_torrent_its_size_cap_allows() {
+        let most_pieces = metadata::MAX_METADATA_SIZE / 20;
+        let bitfield_frame = bitfield::byte_len(u32::try_from(most_pieces).unwrap()) + 1;
+        assert!(METADATA_FRAME as usize >= bitfield_frame);
+        assert!(METADATA_FRAME as usize >= METADATA_PIECE_LEN + 256);
     }
 
     #[test]
