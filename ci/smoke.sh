@@ -151,8 +151,9 @@ set -e
 expect_status "$code" 1 "duplicate add"
 
 echo "smoke: magnet add stays pending without a router"
+i2p_tracker='tr=http%3A%2F%2Ftracker.i2p%2Fannounce'
 magnet_hash=$(printf 'ab%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)
-run add "magnet:?xt=urn:btih:$magnet_hash&dn=smoke-magnet&tr=http://tracker.i2p/a" >/dev/null || fail "magnet add failed"
+run add "magnet:?xt=urn:btih:$magnet_hash&dn=smoke-magnet&$i2p_tracker" >/dev/null || fail "magnet add failed"
 expect_contains "$(run list)" "fetching-metadata" "magnet listing"
 
 set +e
@@ -229,8 +230,8 @@ done
 
 amb_a="abcd$(printf '1%.0s' $(seq 36))"
 amb_b="abcd$(printf '2%.0s' $(seq 36))"
-run add "magnet:?xt=urn:btih:$amb_a&dn=amb-a&tr=http://tracker.i2p/a" >/dev/null || fail "ambiguous magnet a"
-run add "magnet:?xt=urn:btih:$amb_b&dn=amb-b&tr=http://tracker.i2p/a" >/dev/null || fail "ambiguous magnet b"
+run add "magnet:?xt=urn:btih:$amb_a&dn=amb-a&$i2p_tracker" >/dev/null || fail "ambiguous magnet a"
+run add "magnet:?xt=urn:btih:$amb_b&dn=amb-b&$i2p_tracker" >/dev/null || fail "ambiguous magnet b"
 set +e
 out=$(run pause abcd 2>&1)
 code=$?
