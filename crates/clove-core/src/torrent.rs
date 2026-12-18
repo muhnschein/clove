@@ -1561,6 +1561,20 @@ const METADATA_GREETING_FRAMES: u32 = 64;
 
 const METADATA_FRAME_SLACK: u32 = 8;
 
+const METADATA_PIPELINE: usize = 16;
+
+struct MetadataRetry {
+    backoff: Duration,
+    max_backoff: Duration,
+    rounds: u32,
+}
+
+const METADATA_RETRY: MetadataRetry = MetadataRetry {
+    backoff: Duration::from_secs(1),
+    max_backoff: Duration::from_secs(8),
+    rounds: 4,
+};
+
 fn await_extension_handshake<S: std::io::Read>(
     stream: &mut S,
     deadline: std::time::Instant,
@@ -1585,6 +1599,84 @@ fn await_extension_handshake<S: std::io::Read>(
             };
         }
     }
+}
+
+fn fetch_metadata_pieces<S: I2pStream>(
+    stream: &mut S,
+    asm: &mut metadata::MetadataAssembler,
+    their_meta_id: u8,
+    deadline: Instant,
+    retry: &MetadataRetry,
+) -> std::io::Result<()> {
+    let invalid = |m: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, m);
+    let mut pending: std::collections::VecDeque<u32> = asm.missing().collect();
+    let mut outstanding: HashSet<u32> = HashSet::new();
+    let mut paused_until: Option<Instant> = None;
+    let mut backoff = retry.backoff;
+    let mut reject_rounds = 0u32;
+    let mut frames = METADATA_FRAME_SLACK;
+    while !asm.is_complete() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(invalid("peer did not finish serving the metadata in time"));
+        }
+        if paused_until.is_some_and(|until| now >= until) {
+            paused_until = None;
+        }
+        while paused_until.is_none() && outstanding.len() < METADATA_PIPELINE {
+            let Some(piece) = pending.pop_front() else {
+                break;
+            };
+            wire::write_message(
+                stream,
+                &Message::Extended {
+                    id: their_meta_id,
+                    payload: MetadataMessage::Request { piece }.encode(),
+                },
+            )?;
+            outstanding.insert(piece);
+            frames = frames.saturating_add(METADATA_FRAME_SLACK);
+        }
+        if outstanding.is_empty() {
+            let until = paused_until.unwrap_or(deadline).min(deadline);
+            std::thread::sleep(until.saturating_duration_since(now));
+            continue;
+        }
+        if frames == 0 {
+            return Err(invalid(
+                "peer sent frame after frame without completing the metadata",
+            ));
+        }
+        frames -= 1;
+        let body = wire::read_frame(stream, METADATA_FRAME)?;
+        let Ok(Message::Extended { id, payload }) = Message::parse(&body) else {
+            continue;
+        };
+        if id != OUR_METADATA_ID {
+            continue;
+        }
+        match MetadataMessage::parse(&payload) {
+            Ok(MetadataMessage::Data { piece, data, .. }) if outstanding.remove(&piece) => {
+                asm.add_piece(piece, &data)
+                    .map_err(|_| invalid("peer sent a malformed metadata piece"))?;
+                reject_rounds = 0;
+                backoff = retry.backoff;
+            }
+            Ok(MetadataMessage::Reject { piece }) if outstanding.remove(&piece) => {
+                pending.push_front(piece);
+                if paused_until.is_none() {
+                    reject_rounds += 1;
+                    if reject_rounds > retry.rounds {
+                        return Err(invalid("peer kept rejecting metadata pieces"));
+                    }
+                    paused_until = Some(Instant::now() + backoff);
+                    backoff = backoff.saturating_mul(2).min(retry.max_backoff);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn fetch_metadata<S: I2pStream>(
@@ -1636,47 +1728,13 @@ pub fn fetch_metadata<S: I2pStream>(
 
     let mut asm =
         metadata::MetadataAssembler::new(total_size).map_err(|_| invalid("bad metadata size"))?;
-    for piece in 0..asm.num_pieces() {
-        let req = MetadataMessage::Request { piece };
-        wire::write_message(
-            &mut stream,
-            &Message::Extended {
-                id: their_meta_id,
-                payload: req.encode(),
-            },
-        )?;
-    }
-    let mut frames = asm
-        .num_pieces()
-        .saturating_mul(METADATA_FRAME_SLACK)
-        .saturating_add(32);
-    while !asm.is_complete() {
-        if frames == 0 {
-            return Err(invalid(
-                "peer sent frame after frame without completing the metadata",
-            ));
-        }
-        frames -= 1;
-        if std::time::Instant::now() >= deadline {
-            return Err(invalid("peer did not finish serving the metadata in time"));
-        }
-        let body = wire::read_frame(&mut stream, METADATA_FRAME)?;
-        let Ok(Message::Extended { id, payload }) = Message::parse(&body) else {
-            continue;
-        };
-        if id != OUR_METADATA_ID {
-            continue;
-        }
-        match MetadataMessage::parse(&payload) {
-            Ok(MetadataMessage::Data { piece, data, .. }) => {
-                let _ = asm.add_piece(piece, &data);
-            }
-            Ok(MetadataMessage::Reject { .. }) => {
-                return Err(invalid("peer rejected a metadata piece"));
-            }
-            _ => {}
-        }
-    }
+    fetch_metadata_pieces(
+        &mut stream,
+        &mut asm,
+        their_meta_id,
+        deadline,
+        &METADATA_RETRY,
+    )?;
     let bytes = asm
         .finish(info_hash)
         .ok_or_else(|| invalid("metadata failed info-hash verification"))?;
@@ -2455,6 +2513,123 @@ mod tests {
         assert_eq!(
             hs.client.as_deref(),
             Some(format!("clove/{}", crate::VERSION).as_str())
+        );
+    }
+
+    fn meta_with_info_len(len: usize) -> MetaInfo {
+        let base = real_meta(b"x");
+        let mut info = base.raw_info[..base.raw_info.len() - 1].to_vec();
+        let mut pad = len - info.len() - b"7:padding:e".len();
+        while info.len() + b"7:padding:e".len() + pad.to_string().len() + pad > len {
+            pad -= 1;
+        }
+        info.extend_from_slice(format!("7:padding{pad}:").as_bytes());
+        info.extend(std::iter::repeat_n(b'x', pad));
+        info.push(b'e');
+        assert_eq!(info.len(), len);
+        MetaInfo::from_info_dict(&info).unwrap()
+    }
+
+    fn fetch_from_a_clove_peer(
+        meta: &MetaInfo,
+        maintenance: Option<Duration>,
+    ) -> std::io::Result<MetaInfo> {
+        let net = MockNet::new();
+        let dir = TempDir::new("meta-big");
+        let server = Torrent::new(
+            meta,
+            Arc::new(Storage::create(meta, &dir.0, false).unwrap()),
+            &Bitfield::empty(meta.pieces.len().try_into().unwrap()),
+            Mode::RarestFirst,
+            *b"-CV0001-bigmetaserve",
+        );
+        let _ticks = maintenance.map(|period| server.spawn_maintenance(period));
+        let ep_s = net.endpoint();
+        let s_dest = ep_s.dest();
+        let server_bg = Arc::clone(&server);
+        std::thread::spawn(move || {
+            if let Ok((stream, from)) = ep_s.accept() {
+                let _ = server_bg.attach(stream, from);
+            }
+        });
+        let stream = net
+            .endpoint()
+            .dialer()
+            .dial(s_dest, Duration::from_secs(5))
+            .unwrap();
+        fetch_metadata(stream, meta.info_hash.0, *b"-CV0001-clientclient")
+    }
+
+    #[test]
+    fn metadata_filling_the_per_tick_allowance_arrives_without_a_reset() {
+        let pieces = MAX_METADATA_REQUESTS_PER_TICK as usize;
+        let meta = meta_with_info_len(pieces * METADATA_PIECE_LEN);
+        let fetched = fetch_from_a_clove_peer(&meta, None).unwrap();
+        assert_eq!(fetched.info_hash, meta.info_hash);
+    }
+
+    #[test]
+    fn metadata_past_the_per_tick_allowance_arrives_once_the_allowance_resets() {
+        let pieces = MAX_METADATA_REQUESTS_PER_TICK as usize;
+        let meta = meta_with_info_len(pieces * METADATA_PIECE_LEN + 1);
+        let fetched = fetch_from_a_clove_peer(&meta, Some(Duration::from_millis(50))).unwrap();
+        assert_eq!(fetched.info_hash, meta.info_hash);
+    }
+
+    #[test]
+    fn a_peer_that_keeps_rejecting_metadata_is_retried_then_given_up_on() {
+        let net = MockNet::new();
+        let ep_s = net.endpoint();
+        let s_dest = ep_s.dest();
+        let requests = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            let Ok((mut peer, _from)) = ep_s.accept() else {
+                return;
+            };
+            while let Ok(body) = wire::read_frame(&mut peer, 1 << 20) {
+                let Ok(Message::Extended { id: 5, payload }) = Message::parse(&body) else {
+                    continue;
+                };
+                let Ok(MetadataMessage::Request { piece }) = MetadataMessage::parse(&payload)
+                else {
+                    continue;
+                };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let reply = Message::Extended {
+                    id: OUR_METADATA_ID,
+                    payload: MetadataMessage::Reject { piece }.encode(),
+                };
+                if wire::write_message(&mut peer, &reply).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut stream = net
+            .endpoint()
+            .dialer()
+            .dial(s_dest, Duration::from_secs(5))
+            .unwrap();
+        stream.set_timeouts(Some(Duration::from_secs(10)));
+        let mut asm = metadata::MetadataAssembler::new(METADATA_PIECE_LEN + 1).unwrap();
+        let quick = MetadataRetry {
+            backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(4),
+            rounds: 3,
+        };
+        let err = fetch_metadata_pieces(
+            &mut stream,
+            &mut asm,
+            5,
+            Instant::now() + Duration::from_secs(60),
+            &quick,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "peer kept rejecting metadata pieces");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2 * (quick.rounds + 1),
+            "each round asks again for both pieces"
         );
     }
 
