@@ -52,12 +52,19 @@ command -v cargo-fuzz >/dev/null 2>&1 || {
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 [ -n "$OUT" ] || OUT="fuzz/sanitizer-ab-$stamp.txt"
-if [ "$OUT" = - ]; then
-    emit() { printf '%s\n' "$*"; }
-else
+if [ "$OUT" != "-" ]; then
     : > "$OUT"
-    emit() { printf '%s\n' "$*" | tee -a "$OUT"; }
 fi
+
+emit_stream() {
+    if [ "$OUT" = "-" ]; then
+        cat
+    else
+        tee -a "$OUT"
+    fi
+}
+
+emit() { printf '%s\n' "$*" | emit_stream; }
 
 emit "clove fuzz sanitizer A/B"
 emit "when      $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -163,7 +170,7 @@ emit "for in coverage, and what it returns is memory-error detection that a"
 emit "forbid(unsafe_code) workspace cannot produce on its own."
 emit ""
 emit "One caveat on the ratio: a ceiling includes any edge only reachable from a"
-emit "seed the mutator cannot rebuild from cold. `extensions` is the case here —"
+emit "seed the mutator cannot rebuild from cold. extensions is the case here —"
 emit "its two hand-made 16 KiB inputs are not something a 120s cold run will"
 emit "arrive at — so its percentage is deflated. Equally for both arms, so the"
 emit "comparison holds, but do not read it as an absolute."
@@ -180,4 +187,4 @@ emit ""
 emit "If the numbers say drop it, the switch is ci/fuzz.sh --sanitizer, and the"
 emit "honest arrangement is probably a default of none with a periodic address"
 emit "sweep rather than dropping it outright."
-[ "$OUT" = - ] || echo "ab: report written to $OUT" >&2
+[ "$OUT" = "-" ] || echo "ab: report written to $OUT" >&2

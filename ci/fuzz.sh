@@ -109,7 +109,10 @@ seed_corpus() {
     tar xzf fuzz/seed-corpus.tar.gz -C fuzz -k 2>/dev/null || true
 }
 
-corpus_count() { ls "fuzz/corpus/$1" 2>/dev/null | wc -l | tr -d ' '; }
+corpus_count() {
+    corpus_target=$1
+    ls "fuzz/corpus/$corpus_target" 2>/dev/null | wc -l | tr -d ' '
+}
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 [ -n "$OUT" ] || OUT="fuzz/report-$stamp.txt"
@@ -129,7 +132,7 @@ note "rustc     $(rustc +nightly --version 2>/dev/null || echo unknown)"
 note "cargo-fuzz $(cargo-fuzz --version 2>/dev/null || echo unknown)"
 note "host      $(uname -srm)"
 note "dicts     $(ls fuzz/dicts/*.dict 2>/dev/null | wc -l | tr -d ' ') file(s) in fuzz/dicts"
-note "scale     $SCALE${QUICK:+ (quick=$QUICK)}"
+note "scale     $SCALE (quick=$QUICK)"
 note "rss limit $RSS_LIMIT MiB per target"
 note "max input $MAX_LEN_DEFAULT B, except extensions at $(max_len_for extensions) B"
 note "sanitizer $SANITIZER"
@@ -160,16 +163,24 @@ sched=$(for t in $TARGETS; do echo "$(budget_for "$t") $t"; done | sort -rn |
 
 unfinished() {
     n=0
-    for name in $1; do [ -f "$logs/$name.status" ] || n=$((n + 1)); done
+    names=$1
+    for name in $names; do [ -f "$logs/$name.status" ] || n=$((n + 1)); done
     echo "$n"
 }
 
 seconds_for() {
+    timed_target=$1
     if [ "$QUICK" = yes ]; then
         echo 30
     else
-        echo $(( $(budget_for "$1") * SCALE ))
+        echo $(( $(budget_for "$timed_target") * SCALE ))
     fi
+}
+
+stat_of() {
+    stat_name=$1
+    grep -oE "stat::$stat_name: *[0-9]+" "$logs/$t.log" 2>/dev/null |
+        tail -1 | grep -oE '[0-9]+$'
 }
 
 started=''
@@ -202,10 +213,6 @@ fail=0
 for t in $TARGETS; do
     status=$(cat "$logs/$t.status" 2>/dev/null || echo '?')
     secs=$(seconds_for "$t")
-    stat_of() {
-        grep -oE "stat::$1: *[0-9]+" "$logs/$t.log" 2>/dev/null |
-            tail -1 | grep -oE '[0-9]+$'
-    }
     execs=$(stat_of number_of_executed_units)
     per_sec=$(stat_of average_exec_per_sec)
     added=$(stat_of new_units_added)
@@ -217,8 +224,10 @@ for t in $TARGETS; do
     after=$(corpus_count "$t")
 
     gained=''
+    gain_note=''
     if [ -n "${cov:-}" ] && [ -n "${inited:-}" ]; then
         gained=$((cov - inited))
+        gain_note=" (+$gained this run)"
     fi
 
     if [ "$status" = 0 ]; then
@@ -227,7 +236,7 @@ for t in $TARGETS; do
         note "FAIL  $t  (exit $status)"
         fail=1
     fi
-    note "      execs ${execs:-?}  (${per_sec:-?}/s)  cov ${inited:-?} -> ${cov:-?}${gained:+ (+$gained this run)}"
+    note "      execs ${execs:-?}  (${per_sec:-?}/s)  cov ${inited:-?} -> ${cov:-?}$gain_note"
     note "      corpus ${before:-0} -> ${after:-0} files  new-units ${added:-?}  peak-rss ${rss:-?} of $RSS_LIMIT MiB"
 
     plateau_pct=''
@@ -301,6 +310,7 @@ else
                 note "          it against the target's usual exec rate above before"
                 note "          calling it a loop."
                 ;;
+            *) : ;;
         esac
         note ""
         note "input (base64, so the report is enough to reconstruct it):"

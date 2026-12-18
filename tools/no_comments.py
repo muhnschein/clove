@@ -28,6 +28,12 @@ def python_lines(text):
                 yield node.body[0].lineno
 
 
+def starts_comment(line, i, suffix):
+    if suffix == ".toml" or i == 0 or line[i - 1].isspace():
+        return True
+    return suffix in SHELL and line[i - 1] in ";|&()"
+
+
 def hash_comment(line, suffix):
     quote = None
     escaped = False
@@ -36,48 +42,48 @@ def hash_comment(line, suffix):
             escaped = False
         elif char == "\\" and quote != "'":
             escaped = True
-        elif quote:
-            if char == quote:
-                quote = None
-        elif char in "\"'":
+        elif quote == char:
+            quote = None
+        elif not quote and char in "\"'":
             quote = char
-        elif char == "#":
-            if suffix == ".toml" or i == 0 or line[i - 1].isspace():
-                return True
-            if suffix in SHELL and line[i - 1] in ";|&()":
-                return True
+        elif not quote and char == "#" and starts_comment(line, i, suffix):
+            return True
     return False
 
 
-def findings(path, text):
+def rust_lines(text):
+    last = 0
+    line = 1
+    for match in RUST.finditer(text):
+        if match["comment"] and match.start() >= last:
+            line += text.count("\n", last, match.start())
+            yield line
+            last = text.find("\n", match.start())
+            if last == -1:
+                return
+
+
+def line_comment(path, line):
     ext = path.suffix
-    if ext == ".rs":
-        last = 0
-        line = 1
-        for match in RUST.finditer(text):
-            if match["comment"] and match.start() >= last:
-                line += text.count("\n", last, match.start())
-                yield line
-                last = text.find("\n", match.start())
-                if last == -1:
-                    return
-        return
-    if ext == ".py":
+    if path.name == ".gitignore" or ext in {".service", ".properties"}:
+        markers = {".service": "#;", ".properties": "#!"}.get(ext, "#")
+        return line.lstrip().startswith(tuple(markers))
+    if path.name == "Makefile" and not line.startswith("\t"):
+        return re.search(r"(?<!\\)#", line)
+    if ext in SHELL | HASH or path.name == "Makefile":
+        return hash_comment(line, ext)
+    raise ValueError(f"{path}: add comment rules or classify as data")
+
+
+def findings(path, text):
+    if path.suffix == ".rs":
+        yield from rust_lines(text)
+    elif path.suffix == ".py":
         yield from python_lines(text)
-        return
-    for number, line in enumerate(text.splitlines(), 1):
-        if path.name == ".gitignore" or ext in {".service", ".properties"}:
-            markers = {".service": "#;", ".properties": "#!"}.get(ext, "#")
-            if line.lstrip().startswith(tuple(markers)):
+    else:
+        for number, line in enumerate(text.splitlines(), 1):
+            if line_comment(path, line):
                 yield number
-        elif path.name == "Makefile" and not line.startswith("\t"):
-            if re.search(r"(?<!\\)#", line):
-                yield number
-        elif ext in SHELL | HASH or path.name == "Makefile":
-            if hash_comment(line, ext):
-                yield number
-        else:
-            raise ValueError(f"{path}: add comment rules or classify as data")
 
 
 def check(path):

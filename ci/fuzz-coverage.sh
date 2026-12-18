@@ -60,11 +60,12 @@ if ! command -v cargo-fuzz >/dev/null 2>&1; then
     exit 1
 fi
 llvm_tool() {
+    tool=$1
     d="$(rustc +nightly --print target-libdir 2>/dev/null)/../bin"
-    if [ -x "$d/$1" ]; then
-        echo "$d/$1"
-    elif command -v "$1" >/dev/null 2>&1; then
-        command -v "$1"
+    if [ -x "$d/$tool" ]; then
+        echo "$d/$tool"
+    elif command -v "$tool" >/dev/null 2>&1; then
+        command -v "$tool"
     else
         return 1
     fi
@@ -83,14 +84,19 @@ esac
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 [ -n "$OUT" ] || OUT="fuzz/coverage-$stamp.txt"
-if [ "$OUT" = - ]; then
-    emit() { printf '%s\n' "$*"; }
-    emit_stream() { cat; }
-else
+if [ "$OUT" != "-" ]; then
     : > "$OUT"
-    emit() { printf '%s\n' "$*" | tee -a "$OUT"; }
-    emit_stream() { tee -a "$OUT"; }
 fi
+
+emit_stream() {
+    if [ "$OUT" = "-" ]; then
+        cat
+    else
+        tee -a "$OUT"
+    fi
+}
+
+emit() { printf '%s\n' "$*" | emit_stream; }
 
 emit "clove fuzz coverage"
 emit "when      $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -174,4 +180,4 @@ emit "\"never entered\": a target that never calls one is not fuzzing it,"
 emit "whatever its edge count says."
 emit ""
 emit "$cold_total function(s) never entered across the targets measured."
-[ "$OUT" = - ] || echo "coverage: report written to $OUT" >&2
+[ "$OUT" = "-" ] || echo "coverage: report written to $OUT" >&2

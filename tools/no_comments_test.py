@@ -1,8 +1,9 @@
 import unittest
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from no_comments import check, findings
+from no_comments import check, findings, main
 
 
 class CommentTests(unittest.TestCase):
@@ -43,9 +44,31 @@ class CommentTests(unittest.TestCase):
                                 ("_clove.zsh", "#compdef clove")):
             with patch.object(Path, "read_text", return_value=directive + "\n"):
                 self.assertTrue(check(Path(name)))
-            with patch.object(Path, "read_text", return_value="\n" + directive + "\n"):
-                with patch("sys.stderr"):
-                    self.assertFalse(check(Path(name)))
+            with patch.object(Path, "read_text", return_value="\n" + directive + "\n"), \
+                    patch("sys.stderr"):
+                self.assertFalse(check(Path(name)))
+
+    def test_escaped_hash(self):
+        text = "echo \\#literal;#note\n"
+        self.assertEqual(list(findings(Path("a.sh"), text)), [1])
+
+    def test_documentation_and_data(self):
+        for name in ("Cargo.lock", "man/clove.1", "README.md"):
+            self.assertTrue(check(Path(name)))
+
+    @patch("subprocess.check_output", return_value=b"tools/no_comments.py\0gone.rs\0")
+    def test_clean_run(self, files):
+        self.assertEqual(main(), 0)
+        files.assert_called_once()
+
+    @patch("subprocess.check_output", return_value=b"tools/no_comments.py\0")
+    def test_diagnostics(self, files):
+        for source, expected in (("x = 1\n# note", ":2: code comments"), ("if :", "invalid syntax")):
+            with patch.object(Path, "read_text", return_value=source), patch("sys.stderr", new_callable=StringIO) as errors:
+                self.assertEqual(main(), 1)
+                self.assertIn("tools/no_comments.py", errors.getvalue())
+                self.assertIn(expected, errors.getvalue())
+        self.assertEqual(files.call_count, 2)
 
     def test_unknown_type(self):
         with self.assertRaises(ValueError):

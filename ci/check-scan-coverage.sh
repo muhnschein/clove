@@ -1,10 +1,6 @@
 #!/bin/sh
 set -eu
 
-KNOWN='ci/fuzz-coverage.sh
-ci/fuzz-sanitizer-ab.sh
-ci/fuzz.sh'
-
 extract() {
     scan_log="$1"
     root="${GITHUB_WORKSPACE:-$PWD}"
@@ -71,38 +67,10 @@ tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
 extract "$log" > "$tmp/got"
-printf '%s\n' "$KNOWN" | sort -u > "$tmp/known"
-comm -23 "$tmp/got" "$tmp/known" > "$tmp/new"
-comm -13 "$tmp/got" "$tmp/known" > "$tmp/fixed"
-
-status=0
-
-if [ -s "$tmp/new" ]; then
+if [ -s "$tmp/got" ]; then
     echo "check-scan-coverage: the scanner could not parse:" >&2
-    sed 's/^/  /' "$tmp/new" >&2
-    echo >&2
-    echo "It analysed nothing in those files. That is a silent gap in" >&2
-    echo "coverage, not a clean result. Either restate the code in a form" >&2
-    echo "the analyser accepts, or — if the fault is upstream, which"    >&2
-    echo "\`sh -n\` and \`bash -n\` will tell you — baseline it in KNOWN"  >&2
-    echo "in this file, with the reason." >&2
-    status=1
+    sed 's/^/  /' "$tmp/got" >&2
+    exit 1
 fi
 
-if [ -s "$tmp/fixed" ]; then
-    [ "$status" -eq 0 ] || echo >&2
-    echo "check-scan-coverage: these are baselined in KNOWN but parsed" >&2
-    echo "cleanly this run:" >&2
-    sed 's/^/  /' "$tmp/fixed" >&2
-    echo >&2
-    echo "The analyser bug they document is fixed. Drop them from KNOWN" >&2
-    echo "in this file — a baseline nobody prunes stops being a baseline" >&2
-    echo "and starts being a blind spot." >&2
-    status=1
-fi
-
-if [ "$status" -eq 0 ]; then
-    echo "check-scan-coverage: ok ($(wc -l < "$tmp/known" | tr -d ' ') known-unparseable, no new gaps)"
-fi
-
-exit "$status"
+echo "check-scan-coverage: ok"
