@@ -1,0 +1,26 @@
+services:
+  i2pd:
+    image: docker.io/purplei2p/i2pd:release-2.61.0
+    command: ["--sam.enabled=true"]
+    volumes:
+      - i2pd-data:/home/i2pd/data
+    restart: unless-stopped
+
+  clove:
+    image: ghcr.io/muhnschein/clove:latest
+    network_mode: "service:i2pd"
+    depends_on:
+      - i2pd
+    volumes:
+      - clove-data:/var/lib/clove
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./seccomp/cloved.json
+    restart: unless-stopped
+
+volumes:
+  i2pd-data:
+  clove-data:

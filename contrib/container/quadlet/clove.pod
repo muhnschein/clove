@@ -1,0 +1,11 @@
+[Unit]
+Description=clove and the I2P router it speaks to
+
+[Pod]
+PodName=clove
+
+PublishPort=7654:7654/tcp
+PublishPort=7654:7654/udp
+
+[Install]
+WantedBy=default.target

@@ -19,6 +19,10 @@ SHELL = {".sh", ".bash", ".zsh", ".fish"}
 TOML = ".toml"
 TOML_QUOTES = ('"""', "'''", '"', "'")
 HASH = {TOML, ".yaml", ".yml", ".dict"}
+UNIT = "#;"
+LINE_SUFFIXES = {".service": UNIT, ".container": UNIT, ".pod": UNIT, ".volume": UNIT,
+                 ".properties": "#!", ".conf": "#"}
+LINE_FILES = {".gitignore", ".dockerignore", "Containerfile"}
 DATA = {"LICENSE", "Cargo.lock", "docs/PROTOCOL.i2p-bt", "fuzz/seed-corpus.tar.gz"}
 
 
@@ -174,8 +178,8 @@ def rust_lines(text):
 
 def line_comment(path, line):
     ext = path.suffix
-    if path.name == ".gitignore" or ext in {".service", ".properties", ".conf"}:
-        markers = {".service": "#;", ".properties": "#!"}.get(ext, "#")
+    if path.name in LINE_FILES or ext in LINE_SUFFIXES:
+        markers = LINE_SUFFIXES.get(ext, "#")
         return line.lstrip().startswith(tuple(markers))
     if path.name == "Makefile" and not line.startswith("\t"):
         return re.search(r"(?<!\\)#", line)
@@ -200,7 +204,7 @@ def findings(path, text):
 
 
 def check(path):
-    if path.as_posix() in DATA or path.suffix == ".md":
+    if path.as_posix() in DATA or path.suffix in {".md", ".json"}:
         return True
     if path.parent == Path("man") and path.suffix in {".1", ".5", ".7", ".8"}:
         return True

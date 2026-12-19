@@ -1,0 +1,5 @@
+[Unit]
+Description=clove state for the clove pod
+
+[Volume]
+VolumeName=clove-data
