@@ -1,4 +1,4 @@
-pub const VERSION: &str = "2026.08";
+pub const VERSION: &str = "2026.12";
 
 pub mod bencode;
 pub mod bitfield;

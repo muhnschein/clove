@@ -7,7 +7,7 @@ use i2pnet::DestHash;
 use crate::bencode::{self, Value};
 use crate::http;
 
-pub const USER_AGENT: &str = "clove/2026.08";
+pub const USER_AGENT: &str = "clove/2026.12";
 
 pub const MIN_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(60);
 

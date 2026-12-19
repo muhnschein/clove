@@ -1,7 +1,7 @@
 # clove in a container
 
 The published image is `ghcr.io/muhnschein/clove`, tagged with each release
-(`:2026.08`) and `:latest`, for `linux/amd64` and `linux/arm64`. It is built
+(`:2026.12`) and `:latest`, for `linux/amd64` and `linux/arm64`. It is built
 from [`Containerfile`](Containerfile) by
 [`.github/workflows/release.yml`](../../.github/workflows/release.yml) and
 contains two statically linked binaries on `distroless/static` — no shell, no

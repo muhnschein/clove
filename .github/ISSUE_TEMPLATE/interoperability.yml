@@ -36,7 +36,7 @@ body:
     attributes:
       label: clove version
       description: The `version` line from `clove status`, or the commit if you built from a branch.
-      placeholder: "2026.08"
+      placeholder: "2026.12"
     validations:
       required: true
   - type: dropdown
