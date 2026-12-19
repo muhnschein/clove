@@ -142,11 +142,14 @@ jobs:
           \$ sudo install -m 0755 bin/cloved bin/clove /usr/local/bin/
           \$ sudo cp -r man/man* /usr/local/share/man/
           \$ sudo cp systemd/clove.service /etc/systemd/system/
-          \$ test -e /etc/clove/clove.conf || sudo install -D -m 0644 systemd/clove.conf /etc/clove/clove.conf
           \`\`\`
 
-          The last line installs the sample configuration on a first install
-          only; an upgrade keeps the one you have.
+          On a first install only, add the sample configuration the unit
+          reads. Skip this on an upgrade, so your configuration stays:
+
+          \`\`\`console
+          \$ sudo install -D -m 0644 systemd/clove.conf /etc/clove/clove.conf
+          \`\`\`
 
           Check what you downloaded against \`SHA256SUMS\`, and the image
           against its build provenance:
