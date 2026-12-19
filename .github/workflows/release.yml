@@ -68,14 +68,12 @@ jobs:
             --platform linux/amd64,linux/arm64 \
             --build-arg "VERSION=$VERSION" \
             --build-arg "REVISION=$GITHUB_SHA" \
-            --tag "$IMAGE:$VERSION" \
-            --tag "$IMAGE:latest" \
             --provenance=mode=max \
             --metadata-file metadata.json \
-            --push .
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
           digest=$(python3 -c 'import json;print(json.load(open("metadata.json"))["containerimage.digest"])')
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "pushed $IMAGE:$VERSION at $digest"
+          echo "pushed $IMAGE@$digest, untagged until the tarballs are built"
 
   release:
     name: Release
@@ -84,7 +82,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
-      packages: read
+      packages: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Assemble the tarballs
@@ -97,31 +95,17 @@ jobs:
           set -eu
           printf '%s' "$REGISTRY_TOKEN" \
             | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
-          mkdir -p dist
-          for arch in amd64:x86_64 arm64:aarch64; do
-              docker_arch=${arch%:*}
-              cpu=${arch#*:}
-              name="clove-$VERSION-$cpu-linux-musl"
-              root="dist/$name"
-              mkdir -p "$root/bin" "$root/man/man1" "$root/man/man5" \
-                       "$root/man/man7" "$root/man/man8" "$root/systemd"
-              cid=$(docker create --platform "linux/$docker_arch" "$IMAGE@$DIGEST")
-              docker cp "$cid:/usr/bin/cloved" "$root/bin/cloved"
-              docker cp "$cid:/usr/bin/clove" "$root/bin/clove"
-              docker rm "$cid" >/dev/null
-              cp man/clove.1 "$root/man/man1/"
-              cp man/clove.conf.5 "$root/man/man5/"
-              cp man/clove-api.7 "$root/man/man7/"
-              cp man/cloved.8 "$root/man/man8/"
-              sed -e 's|@BINDIR@|/usr/local/bin|g' -e 's|@SYSCONFDIR@|/etc|g' \
-                  contrib/systemd/system/clove.service > "$root/systemd/clove.service"
-              cp contrib/systemd/system/clove.conf "$root/systemd/clove.conf"
-              cp LICENSE README.md "$root/"
-              tar -czf "dist/$name.tar.gz" -C dist "$name"
-              rm -rf "$root"
-          done
-          (cd dist && sha256sum clove-*.tar.gz > SHA256SUMS)
-          cat dist/SHA256SUMS
+          ./ci/release-tarballs.sh "$IMAGE@$DIGEST" "$VERSION" dist
+      - name: Tag the image
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -eu
+          docker buildx imagetools create \
+            --tag "$IMAGE:$VERSION" \
+            --tag "$IMAGE:latest" \
+            "$IMAGE@$DIGEST"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -158,8 +142,11 @@ jobs:
           \$ sudo install -m 0755 bin/cloved bin/clove /usr/local/bin/
           \$ sudo cp -r man/man* /usr/local/share/man/
           \$ sudo cp systemd/clove.service /etc/systemd/system/
-          \$ sudo install -D -m 0644 systemd/clove.conf /etc/clove/clove.conf
+          \$ test -e /etc/clove/clove.conf || sudo install -D -m 0644 systemd/clove.conf /etc/clove/clove.conf
           \`\`\`
+
+          The last line installs the sample configuration on a first install
+          only; an upgrade keeps the one you have.
 
           Check what you downloaded against \`SHA256SUMS\`, and the image
           against its build provenance:

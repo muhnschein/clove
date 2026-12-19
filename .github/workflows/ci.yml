@@ -265,3 +265,45 @@ jobs:
           echo "quadlet: clove-pod, i2pd and cloved all generate"
       - if: always()
         run: docker rm -f clove-ci >/dev/null 2>&1 || true
+
+  release-tarballs:
+    name: Release tarballs from a two-architecture image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Start a local registry
+        run: |
+          docker run -d --name registry -p 127.0.0.1:5000:5000 \
+            docker.io/library/registry@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
+      - name: Build both architectures and push by digest
+        id: build
+        run: |
+          set -eu
+          docker buildx create --name clove --driver docker-container \
+            --driver-opt network=host --use
+          docker buildx build \
+            --file contrib/container/Containerfile \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION=ci \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            --provenance=mode=max \
+            --metadata-file metadata.json \
+            --output "type=image,name=localhost:5000/clove,push-by-digest=true,name-canonical=true,push=true,registry.insecure=true" .
+          digest=$(python3 -c 'import json;print(json.load(open("metadata.json"))["containerimage.digest"])')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Extract and package both architectures
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -eu
+          ./ci/release-tarballs.sh "localhost:5000/clove@$DIGEST" ci dist
+          for cpu in x86_64 aarch64; do
+              tar -tzf "dist/clove-ci-$cpu-linux-musl.tar.gz" \
+                | grep -qx "clove-ci-$cpu-linux-musl/systemd/clove.conf" || {
+                  echo "no systemd/clove.conf in the $cpu tarball" >&2
+                  exit 1
+              }
+          done
+      - if: always()
+        run: docker rm -f registry >/dev/null 2>&1 || true
