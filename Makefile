@@ -1,5 +1,6 @@
 .PHONY: test smoke chaos router router-trace install-test fmt lint comment-lint man-lint \
-        doc-lint fuzz fuzz-all fuzz-seed fuzz-coverage fuzz-sanitizer-ab install uninstall
+        doc-lint fuzz fuzz-all fuzz-seed fuzz-coverage fuzz-sanitizer-ab container \
+        seccomp-profile install uninstall
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
@@ -75,6 +76,13 @@ man-lint:
 
 doc-lint:
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+
+IMAGE ?= clove:dev
+container:
+	docker build -f contrib/container/Containerfile -t $(IMAGE) .
+
+seccomp-profile:
+	@./ci/seccomp-profile.sh $(if $(WRITE),--write,--check)
 
 install:
 	cargo build --workspace --release

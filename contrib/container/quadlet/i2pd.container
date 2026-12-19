@@ -1,0 +1,19 @@
+[Unit]
+Description=i2pd, the I2P router for the clove pod
+
+[Container]
+Image=docker.io/purplei2p/i2pd:release-2.61.0
+ContainerName=i2pd
+Pod=clove.pod
+Volume=i2pd-data.volume:/home/i2pd/data:Z
+
+Exec=--sam.enabled=true --port=7654
+
+NoNewPrivileges=true
+
+[Service]
+Restart=always
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

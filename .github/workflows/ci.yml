@@ -109,3 +109,201 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb
+
+  musl:
+    name: Static musl build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      - run: cargo build --release --workspace --locked --target x86_64-unknown-linux-musl
+      - name: The binaries are static
+        run: |
+          set -eu
+          for bin in cloved clove; do
+              path=target/x86_64-unknown-linux-musl/release/$bin
+              file "$path" | grep -q 'static' || {
+                  echo "$bin is not statically linked:" >&2
+                  file "$path" >&2
+                  exit 1
+              }
+          done
+      - run: sudo apt-get update && sudo apt-get install -y strace || true
+      - name: Drive the musl binaries end to end
+        env:
+          CLOVE_BIN_DIR: target/x86_64-unknown-linux-musl/release
+        run: |
+          set -eu
+          ./ci/smoke.sh
+          ./ci/router.sh --trace
+      - name: The seccomp profile still fits
+        env:
+          CLOVE_BIN_DIR: target/x86_64-unknown-linux-musl/release
+        run: ./ci/seccomp-profile.sh --check
+      - name: aarch64 compiles
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: cargo check --release --workspace --locked --target aarch64-unknown-linux-musl
+
+  container:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - run: docker build -f contrib/container/Containerfile -t clove:ci .
+      - name: It runs as the unprivileged uid
+        run: |
+          set -eu
+          user=$(docker inspect --format '{{ .Config.User }}' clove:ci)
+          [ "$user" = "65532:65532" ] || {
+              echo "image runs as \"$user\", expected 65532:65532" >&2
+              exit 1
+          }
+      - name: It starts, and its CLI can reach it
+        run: |
+          set -eu
+          docker volume create clove-ci-data >/dev/null
+          docker run -d --name clove-ci \
+            --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --security-opt seccomp=contrib/container/seccomp/cloved.json \
+            -v clove-ci-data:/var/lib/clove \
+            clove:ci >/dev/null
+          for _ in $(seq 20); do
+              if docker exec clove-ci clove status >status.txt 2>&1; then
+                  break
+              fi
+              sleep 1
+          done
+          cat status.txt
+          grep -q 'waiting-for-router' status.txt || {
+              echo "the daemon never came up in its container" >&2
+              docker logs clove-ci >&2
+              exit 1
+          }
+          docker exec clove-ci clove list >/dev/null
+      - name: Which syscalls the profile refused
+        if: failure()
+        run: |
+          set -eu
+          python3 - contrib/container/seccomp/cloved.json "$RUNNER_TEMP/log.json" <<'PROF'
+          import json, sys
+          profile = json.load(open(sys.argv[1]))
+          profile["defaultAction"] = "SCMP_ACT_LOG"
+          profile.pop("defaultErrnoRet", None)
+          json.dump(profile, open(sys.argv[2], "w"))
+          PROF
+          docker rm -f clove-ci-log >/dev/null 2>&1 || true
+          docker run -d --name clove-ci-log \
+            --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --security-opt seccomp="$RUNNER_TEMP/log.json" \
+            clove:ci >/dev/null || true
+          sleep 5
+          docker exec clove-ci-log clove status >/dev/null 2>&1 || true
+          docker exec clove-ci-log clove list >/dev/null 2>&1 || true
+          sudo dmesg | grep -F 'type=1326' | tail -60 > "$RUNNER_TEMP/audit.txt" || true
+          python3 - "$RUNNER_TEMP/audit.txt" <<'AUDIT'
+          import glob, re, sys
+          names = {}
+          for header in glob.glob("/usr/include/**/unistd_64.h", recursive=True):
+              for line in open(header):
+                  m = re.match(r"#define __NR_([a-z0-9_]+)\s+(\d+)", line)
+                  if m:
+                      names[int(m.group(2))] = m.group(1)
+          seen = sorted({int(n) for n in re.findall(r"syscall=(\d+)", open(sys.argv[1]).read())})
+          if not seen:
+              print("no seccomp audit records; the failure was something else")
+          for number in seen:
+              print(f"  {names.get(number, '?'):24} (syscall {number})")
+          AUDIT
+          docker rm -f clove-ci-log >/dev/null 2>&1 || true
+      - name: What the sandbox came to here
+        run: docker logs clove-ci 2>&1 | grep -i 'sandbox' || true
+      - name: The Quadlet units generate
+        run: |
+          set -eu
+          gen=""
+          for path in /usr/libexec/podman/quadlet /usr/lib/podman/quadlet; do
+              [ -x "$path" ] && gen="$path" && break
+          done
+          if [ -z "$gen" ]; then
+              echo "quadlet: SKIP (no quadlet generator on this runner)"
+              exit 0
+          fi
+          version=$(podman --version 2>/dev/null | awk '{print $3}')
+          case "${version%%.*}" in
+          ''|*[!0-9]*)
+              echo "quadlet: SKIP (no podman version to read: '${version:-}')"
+              exit 0
+              ;;
+          *) ;;
+          esac
+          if [ "${version%%.*}" -lt 5 ]; then
+              echo "quadlet: SKIP (podman $version; pod units need 5.0)"
+              exit 0
+          fi
+          out=$(mktemp -d)
+          QUADLET_UNIT_DIRS="$PWD/contrib/container/quadlet" \
+              "$gen" -dryrun -user > "$out/units.txt" 2> "$out/err.txt" || {
+              echo "quadlet: the generator refused the units" >&2
+              cat "$out/err.txt" >&2
+              exit 1
+          }
+          cat "$out/err.txt"
+          if grep -qiE 'error|unsupported key' "$out/err.txt"; then
+              echo "quadlet: the generator complained about the units" >&2
+              exit 1
+          fi
+          for unit in clove-pod.service i2pd.service cloved.service; do
+              grep -q "$unit" "$out/units.txt" || {
+                  echo "quadlet: no $unit was generated" >&2
+                  cat "$out/units.txt" >&2
+                  exit 1
+              }
+          done
+          echo "quadlet: clove-pod, i2pd and cloved all generate"
+      - if: always()
+        run: docker rm -f clove-ci >/dev/null 2>&1 || true
+
+  release-tarballs:
+    name: Release tarballs from a two-architecture image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Start a local registry
+        run: |
+          docker run -d --name registry -p 127.0.0.1:5000:5000 \
+            docker.io/library/registry@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
+      - name: Build both architectures and push by digest
+        id: build
+        run: |
+          set -eu
+          docker buildx create --name clove --driver docker-container \
+            --driver-opt network=host --use
+          docker buildx build \
+            --file contrib/container/Containerfile \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION=ci \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            --provenance=mode=max \
+            --metadata-file metadata.json \
+            --output "type=image,name=localhost:5000/clove,push-by-digest=true,name-canonical=true,push=true,registry.insecure=true" .
+          digest=$(python3 -c 'import json;print(json.load(open("metadata.json"))["containerimage.digest"])')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Extract and package both architectures
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -eu
+          ./ci/release-tarballs.sh "localhost:5000/clove@$DIGEST" ci dist
+          for cpu in x86_64 aarch64; do
+              tar -tzf "dist/clove-ci-$cpu-linux-musl.tar.gz" \
+                | grep -qx "clove-ci-$cpu-linux-musl/systemd/clove.conf" || {
+                  echo "no systemd/clove.conf in the $cpu tarball" >&2
+                  exit 1
+              }
+          done
+      - if: always()
+        run: docker rm -f registry >/dev/null 2>&1 || true

@@ -92,9 +92,11 @@ class CommentTests(unittest.TestCase):
                 self.assertEqual(list(findings(Path("a.sh"), text)), expected)
 
     def test_line_comments(self):
-        for name in ("a.properties", ".gitignore", "a.service", "a.conf"):
+        for name in ("a.properties", ".gitignore", ".dockerignore", "Containerfile", "a.service",
+                     "a.container", "a.pod", "a.volume", "a.conf"):
             self.assertEqual(list(findings(Path(name), "  # comment\nkey=a#b")), [1])
-        self.assertEqual(list(findings(Path("a.service"), "; comment")), [1])
+        for name in ("a.service", "a.container", "a.pod", "a.volume"):
+            self.assertEqual(list(findings(Path(name), "; comment")), [1])
 
     def test_directives(self):
         for name, directive in (("ci.sh", "#!/bin/sh"), ("a.py", "#!/usr/bin/env python3"),
@@ -110,7 +112,7 @@ class CommentTests(unittest.TestCase):
         self.assertEqual(list(findings(Path("a.sh"), text)), [1])
 
     def test_documentation_and_data(self):
-        for name in ("Cargo.lock", "man/clove.1", "README.md"):
+        for name in ("Cargo.lock", "man/clove.1", "README.md", "profile.json"):
             self.assertTrue(check(Path(name)))
 
     @patch("subprocess.check_output", return_value=b"tools/no_comments.py\0gone.rs\0")

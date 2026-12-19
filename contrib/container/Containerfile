@@ -1,0 +1,49 @@
+FROM --platform=$BUILDPLATFORM docker.io/library/rust@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55 AS build
+
+ARG TARGETARCH
+
+WORKDIR /src
+COPY . .
+
+RUN set -eu; \
+    case "$TARGETARCH" in \
+    amd64) target=x86_64-unknown-linux-musl ;; \
+    arm64) target=aarch64-unknown-linux-musl ;; \
+    *) echo "clove: no musl target for TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "$target"; \
+    var=$(echo "$target" | tr 'a-z-' 'A-Z_'); \
+    export "CARGO_TARGET_${var}_LINKER=rust-lld"; \
+    export "CARGO_TARGET_${var}_RUSTFLAGS=-C target-feature=+crt-static"; \
+    cargo build --release --workspace --locked --target "$target"; \
+    mkdir -p /out/usr/bin /out/var/lib/clove; \
+    cp "target/$target/release/cloved" "target/$target/release/clove" /out/usr/bin/; \
+    chmod 0700 /out/var/lib/clove
+
+FROM gcr.io/distroless/static-debian12@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+
+COPY --from=build /out/usr/bin/cloved /usr/bin/cloved
+COPY --from=build /out/usr/bin/clove /usr/bin/clove
+COPY --from=build --chown=65532:65532 /out/var/lib/clove /var/lib/clove
+
+ENV XDG_DATA_HOME=/var/lib \
+    XDG_CONFIG_HOME=/etc
+
+VOLUME /var/lib/clove
+
+USER 65532:65532
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
+    CMD ["/usr/bin/clove", "status"]
+
+ENTRYPOINT ["/usr/bin/cloved"]
+
+ARG VERSION
+ARG REVISION
+LABEL org.opencontainers.image.title="clove" \
+      org.opencontainers.image.description="An I2P-only BitTorrent client" \
+      org.opencontainers.image.licenses="ISC" \
+      org.opencontainers.image.source="https://github.com/muhnschein/clove" \
+      org.opencontainers.image.documentation="https://github.com/muhnschein/clove/blob/main/contrib/container/README.md" \
+      org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.revision="$REVISION"

@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  guard:
+    name: Tag agrees with the tree
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - id: version
+        run: |
+          set -eu
+          tag=${GITHUB_REF_NAME#v}
+          tree=$(sed -n 's/^pub const VERSION: &str = "\(.*\)";$/\1/p' crates/clove-core/src/lib.rs)
+          if [ "$tag" != "$tree" ]; then
+              echo "tag $GITHUB_REF_NAME is version $tag; clove_core::VERSION says $tree" >&2
+              exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+
+  image:
+    name: Image
+    needs: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Log in to ghcr.io
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: |
+          set -eu
+          printf '%s' "$REGISTRY_TOKEN" \
+            | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+      - name: Create a builder
+        run: docker buildx create --name clove --driver docker-container --use
+      - id: build
+        name: Build and push
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          set -eu
+          docker buildx build \
+            --file contrib/container/Containerfile \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg "VERSION=$VERSION" \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            --provenance=mode=max \
+            --metadata-file metadata.json \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
+          digest=$(python3 -c 'import json;print(json.load(open("metadata.json"))["containerimage.digest"])')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "pushed $IMAGE@$digest, untagged until the tarballs are built"
+
+  release:
+    name: Release
+    needs: [guard, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Assemble the tarballs
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: |
+          set -eu
+          printf '%s' "$REGISTRY_TOKEN" \
+            | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          ./ci/release-tarballs.sh "$IMAGE@$DIGEST" "$VERSION" dist
+      - name: Tag the image
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -eu
+          docker buildx imagetools create \
+            --tag "$IMAGE:$VERSION" \
+            --tag "$IMAGE:latest" \
+            "$IMAGE@$DIGEST"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.guard.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -eu
+          cat > notes.md <<NOTES
+          Container
+          ---------
+
+          \`\`\`console
+          \$ docker pull $IMAGE:$VERSION
+          \`\`\`
+
+          \`linux/amd64\` and \`linux/arm64\`, digest \`$DIGEST\`. The image is
+          \`distroless/static\` with two statically linked binaries on it and
+          nothing else — see
+          [contrib/container/README.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/contrib/container/README.md)
+          for how to run it beside a router, which it has to share a network
+          namespace with.
+
+          Binaries
+          --------
+
+          Statically linked against musl, so they run on any Linux 6.12 or
+          newer of that architecture, and unstripped, so a crash report still
+          carries symbols. They are copied out of the image above rather than
+          built separately.
+
+          \`\`\`console
+          \$ tar xzf clove-$VERSION-x86_64-linux-musl.tar.gz
+          \$ cd clove-$VERSION-x86_64-linux-musl
+          \$ sudo install -m 0755 bin/cloved bin/clove /usr/local/bin/
+          \$ sudo cp -r man/man* /usr/local/share/man/
+          \$ sudo cp systemd/clove.service /etc/systemd/system/
+          \`\`\`
+
+          On a first install only, add the sample configuration the unit
+          reads. Skip this on an upgrade, so your configuration stays:
+
+          \`\`\`console
+          \$ sudo install -D -m 0644 systemd/clove.conf /etc/clove/clove.conf
+          \`\`\`
+
+          Check what you downloaded against \`SHA256SUMS\`, and the image
+          against its build provenance:
+
+          \`\`\`console
+          \$ sha256sum -c SHA256SUMS --ignore-missing
+          \$ docker buildx imagetools inspect $IMAGE:$VERSION --format '{{ json .Provenance }}'
+          \`\`\`
+
+          You still need an external I2P router exposing SAMv3 on loopback.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" \
+            --title "clove $VERSION" \
+            --notes-file notes.md \
+            --verify-tag \
+            dist/clove-*.tar.gz dist/SHA256SUMS

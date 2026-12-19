@@ -1,0 +1,22 @@
+[Unit]
+Description=clove, an I2P-only BitTorrent daemon
+After=i2pd.service
+
+[Container]
+Image=ghcr.io/muhnschein/clove:latest
+ContainerName=cloved
+Pod=clove.pod
+Volume=clove-data.volume:/var/lib/clove:Z
+
+ReadOnly=true
+
+NoNewPrivileges=true
+DropCapability=ALL
+
+SeccompProfile=/etc/containers/seccomp/cloved.json
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

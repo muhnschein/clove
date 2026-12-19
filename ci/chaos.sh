@@ -2,10 +2,11 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-cloved="$root/target/debug/cloved"
-clove="$root/target/debug/clove"
+bindir="${CLOVE_BIN_DIR:-$root/target/debug}"
+cloved="$bindir/cloved"
+clove="$bindir/clove"
 [ -x "$cloved" ] && [ -x "$clove" ] || {
-    echo "chaos: build the binaries first (cargo build --workspace)" >&2
+    echo "chaos: no cloved/clove in $bindir (cargo build --workspace)" >&2
     exit 1
 }
 

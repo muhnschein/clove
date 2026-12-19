@@ -1,0 +1,5 @@
+[Unit]
+Description=i2pd state for the clove pod
+
+[Volume]
+VolumeName=i2pd-data
