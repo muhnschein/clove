@@ -127,22 +127,27 @@ done
 n=0
 cli() {
     n=$((n + 1))
-    timeout 20 strace -f -qq -o "$work/trace-cli-$n.txt" \
-        "$clove" "$@" >/dev/null 2>&1 || true
+    if ! timeout 20 strace -f -qq -o "$work/trace-cli-$n.txt" \
+        "$clove" "$@" >"$work/cli-$n.out" 2>&1; then
+        echo "seccomp-profile: FAIL: clove $*:" >&2
+        cat "$work/cli-$n.out" >&2
+        fail "a traced CLI call failed, so its trace is incomplete"
+    fi
 }
+magnet_hash=$(printf 'ab%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)
 cli status
 cli add "$work/t.torrent"
 cli list
 cli list --json
 cli show 1
 cli pause 1
-cli resume 1
 cli verify 1
+cli resume 1
 cli sequential 1 on
 cli priorities 1 1
 cli seed-ratio 1 2.0
 cli completions bash
-cli add "magnet:?xt=urn:btih:$info_hash"
+cli add "magnet:?xt=urn:btih:$magnet_hash&tr=http%3A%2F%2Ftracker.trace.i2p%2Fa"
 cli remove --all
 cli status
 
