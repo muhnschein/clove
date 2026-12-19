@@ -204,17 +204,17 @@ TAIL
     exit 0
 fi
 
-printf '%s\n' "$observed" > "$work/observed.txt"
+printf '%s\n' "$allowed" > "$work/wanted.txt"
 missing=$(
-    python3 - "$profile" "$work/observed.txt" <<'PROF'
+    python3 - "$profile" "$work/wanted.txt" <<'PROF'
 import json, sys
 profile = json.load(open(sys.argv[1]))
 allowed = set()
 for rule in profile["syscalls"]:
     if rule["action"] == "SCMP_ACT_ALLOW":
         allowed.update(rule["names"])
-observed = set(open(sys.argv[2]).read().split())
-print("\n".join(sorted(observed - allowed)))
+wanted = set(open(sys.argv[2]).read().split())
+print("\n".join(sorted(wanted - allowed)))
 PROF
 )
 

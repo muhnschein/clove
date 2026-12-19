@@ -45,6 +45,7 @@
         "futex",
         "futex_waitv",
         "getdents64",
+        "geteuid",
         "getpid",
         "getppid",
         "getrandom",
