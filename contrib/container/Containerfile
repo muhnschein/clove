@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.94.1-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55 AS build
+FROM --platform=$BUILDPLATFORM docker.io/library/rust@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55 AS build
 
 ARG TARGETARCH
 
@@ -20,7 +20,7 @@ RUN set -eu; \
     cp "target/$target/release/cloved" "target/$target/release/clove" /out/usr/bin/; \
     chmod 0700 /out/var/lib/clove
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+FROM gcr.io/distroless/static-debian12@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 COPY --from=build /out/usr/bin/cloved /usr/bin/cloved
 COPY --from=build /out/usr/bin/clove /usr/bin/clove

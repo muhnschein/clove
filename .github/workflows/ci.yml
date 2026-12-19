@@ -237,6 +237,7 @@ jobs:
               echo "quadlet: SKIP (no podman version to read: '${version:-}')"
               exit 0
               ;;
+          *) ;;
           esac
           if [ "${version%%.*}" -lt 5 ]; then
               echo "quadlet: SKIP (podman $version; pod units need 5.0)"
