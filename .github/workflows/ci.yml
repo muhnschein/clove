@@ -110,23 +110,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb
 
-  # The published image and the release binaries are musl, and the daemon's
-  # seccomp allowlist is libc-sensitive: `thread::sleep` is `clock_nanosleep`
-  # under glibc and `nanosleep` under musl, so a list derived from one libc
-  # can refuse a syscall the other's binary makes — which is a daemon that
-  # dies on its first reconnect backoff, in the build nobody tests. So the
-  # musl build gets the same end-to-end run the gnu one gets, tracing
-  # included.
   musl:
     name: Static musl build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       - run: cargo build --release --workspace --locked --target x86_64-unknown-linux-musl
-      # `distroless/static` has no libc to load, so a binary that stopped
-      # being static would be an image that cannot start.
       - name: The binaries are static
         run: |
           set -eu
@@ -146,44 +137,21 @@ jobs:
           set -eu
           ./ci/smoke.sh
           ./ci/router.sh --trace
-      # The container seccomp profile is generated from what these binaries
-      # actually call, so it is these binaries it has to keep fitting — and a
-      # syscall the profile lacks is a daemon that dies at a moment no test
-      # reaches. The other half of this question (whether a runtime agrees
-      # with the profile) is the container job below, which starts the image
-      # under it.
       - name: The seccomp profile still fits
         env:
           CLOVE_BIN_DIR: target/x86_64-unknown-linux-musl/release
         run: ./ci/seccomp-profile.sh --check
-
-      # The other architecture the image is published for. Only a compile:
-      # nothing here can run it, and what breaks across architectures is the
-      # syscall table the sandbox names, which is a compile-time question.
-      # `rust-lld` because the runner's `cc` cannot link an aarch64 object,
-      # and the workspace has no C dependencies that would need more.
       - name: aarch64 compiles
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: cargo check --release --workspace --locked --target aarch64-unknown-linux-musl
 
-  # A Containerfile that stopped building is a release that fails at the tag,
-  # which is the worst moment to find out. This also exercises the claims the
-  # image makes about itself: that it runs unprivileged on a read-only root
-  # filesystem, under contrib/container/seccomp/cloved.json rather than the
-  # runtime's default profile, that a fresh named volume arrives writable by
-  # the uid inside, and that the CLI in it can reach the daemon.
-  #
-  # The seccomp profile is the reason the `docker exec` below is an assertion
-  # and not a convenience: the profile covers every process in the container,
-  # so a filter too narrow for the CLI breaks `clove list` and the image's own
-  # health check while leaving the daemon looking fine.
   container:
     name: Container image
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - run: docker build -f contrib/container/Containerfile -t clove:ci .
       - name: It runs as the unprivileged uid
         run: |
@@ -193,9 +161,6 @@ jobs:
               echo "image runs as \"$user\", expected 65532:65532" >&2
               exit 1
           }
-      # No router and no host network: the container has a namespace of its
-      # own, nothing is listening on its loopback, and `waiting-for-router` is
-      # therefore the correct and asserted answer.
       - name: It starts, and its CLI can reach it
         run: |
           set -eu
@@ -218,13 +183,6 @@ jobs:
               exit 1
           }
           docker exec clove-ci clove list >/dev/null
-      # A seccomp denial is silent. The process dies with EPERM somewhere
-      # inside the runtime's own init and the runtime reports whatever it
-      # noticed next — the first failure here was a complaint about a network
-      # namespace it could not bind-mount, which says nothing about the
-      # syscall that caused it. So on any failure above, run the same profile
-      # again in logging mode: the kernel then names every call the profile
-      # does not allow, and the fix is a line in ci/seccomp-profile.sh.
       - name: Which syscalls the profile refused
         if: failure()
         run: |
@@ -245,8 +203,6 @@ jobs:
           docker exec clove-ci-log clove status >/dev/null 2>&1 || true
           docker exec clove-ci-log clove list >/dev/null 2>&1 || true
           sudo dmesg | grep -F 'type=1326' | tail -60 > "$RUNNER_TEMP/audit.txt" || true
-          # The audit record carries syscall numbers; the names are in the
-          # kernel headers the runner already has.
           python3 - "$RUNNER_TEMP/audit.txt" <<'AUDIT'
           import glob, re, sys
           names = {}
@@ -262,26 +218,8 @@ jobs:
               print(f"  {names.get(number, '?'):24} (syscall {number})")
           AUDIT
           docker rm -f clove-ci-log >/dev/null 2>&1 || true
-
-      # Not an assertion: which of Layer 2's two mechanisms a container
-      # runtime lets through is a property of the host's seccomp profile and
-      # kernel, and the daemon degrades to a log line either way. Printing it
-      # is how the answer for GitHub's runners stays visible as both move.
       - name: What the sandbox came to here
         run: docker logs clove-ci 2>&1 | grep -i 'sandbox' || true
-      # The Quadlet units are the recommended way to run this image, and
-      # nothing above touches them — the runner has Docker, not a podman pod.
-      # Quadlet's own generator settles the half that can be settled without
-      # one: that the units parse, that every key is a key podman knows, and
-      # that they generate the three services they claim to.
-      #
-      # It needs a podman that has pods in Quadlet at all. `.pod` units and
-      # `Pod=` in `[Container]` arrived in 5.0, and ubuntu-latest ships 4.9,
-      # whose generator loads the two container units, accepts every other key
-      # in them, and rejects `Pod=` — which is a fact about the runner rather
-      # than about these files. So this skips below 5.0, the way man-lint
-      # skips without mandoc, and starts asserting the day the runner image
-      # catches up.
       - name: The Quadlet units generate
         run: |
           set -eu
@@ -312,8 +250,6 @@ jobs:
               exit 1
           }
           cat "$out/err.txt"
-          # The generator reports a bad key as a warning and carries on, so a
-          # clean exit is not the assertion — the units it produced are.
           if grep -qiE 'error|unsupported key' "$out/err.txt"; then
               echo "quadlet: the generator complained about the units" >&2
               exit 1
