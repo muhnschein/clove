@@ -15,8 +15,15 @@ repo=${ref%@*}
     exit 1
 }
 
-index=$(docker buildx imagetools inspect --raw "$ref")
 mkdir -p "$out"
+for file in "clove-$version-x86_64-linux-musl.tar.gz" "clove-$version-aarch64-linux-musl.tar.gz" SHA256SUMS; do
+    [ ! -e "$out/$file" ] && [ ! -L "$out/$file" ] || {
+        echo "release: $out/$file already exists" >&2
+        exit 1
+    }
+done
+
+index=$(docker buildx imagetools inspect --raw "$ref")
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 made=""
@@ -38,10 +45,6 @@ print(found[0])
 ' "$docker_arch")
 
     name="clove-$version-$cpu-linux-musl"
-    [ ! -e "$out/$name.tar.gz" ] && [ ! -L "$out/$name.tar.gz" ] || {
-        echo "release: $out/$name.tar.gz already exists" >&2
-        exit 1
-    }
     dir="$stage/$name"
     mkdir -p "$dir/bin" "$dir/man/man1" "$dir/man/man5" "$dir/man/man7" \
         "$dir/man/man8" "$dir/systemd"
