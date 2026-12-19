@@ -95,8 +95,8 @@ distribution they land on, and they are copied out of the published image, so
 they are the same bytes it runs.
 
 ```console
-$ tar xzf clove-2026.8.0-x86_64-linux-musl.tar.gz
-$ cd clove-2026.8.0-x86_64-linux-musl
+$ tar xzf clove-2026.08-x86_64-linux-musl.tar.gz
+$ cd clove-2026.08-x86_64-linux-musl
 $ sudo install -m 0755 bin/cloved bin/clove /usr/local/bin/
 $ sudo cp -r man/man* /usr/local/share/man/
 ```
@@ -204,7 +204,7 @@ recorded in [`docs/PROTOCOL.i2p-bt`](docs/PROTOCOL.i2p-bt).
 ## Versioning
 
 Releases are named for the month they were cut in and promises nothing about
-compatibility; a tag of the form `v2026.8.0` is what publishes one — the
+compatibility; a tag of the form `v2026.08` is what publishes one — the
 image, the tarballs and the release notes all come from
 [`.github/workflows/release.yml`](.github/workflows/release.yml); that promise belongs to the state format's own version, in
 [`docs/STATE-FORMAT.md`](docs/STATE-FORMAT.md).
