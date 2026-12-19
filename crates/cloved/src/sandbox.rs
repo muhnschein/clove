@@ -232,6 +232,7 @@ mod seccomp {
     const ALLOWED_LEGACY: &[libc::c_long] = &[
         libc::SYS_open,
         libc::SYS_stat,
+        libc::SYS_lstat,
         libc::SYS_poll,
         libc::SYS_mkdir,
         libc::SYS_rmdir,
